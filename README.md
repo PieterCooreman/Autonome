@@ -53,6 +53,7 @@ The ASPPY source folder is **not** required — install the runtime with `pip` (
   - [Project workspace (AI Builder)](#project-workspace-ai-builder)
 - [How a generation works](#how-a-generation-works)
 - [Uploading images](#uploading-images)
+  - [No photos? Wikimedia Commons](#no-photos-wikimedia-commons)
   - [AI photo analysis](#ai-photo-analysis)
   - [Editing photos](#editing-photos)
 - [Version history & restores](#version-history--restores)
@@ -80,6 +81,8 @@ The ASPPY source folder is **not** required — install the runtime with `pip` (
   page.
 - **Bring your own photos** — upload images; the AI weaves them into the design. Images wider
   than 1920 px are automatically resized.
+- **Real photos when you have none** — without uploads, Autonome finds matching photos on
+  Wikimedia Commons and adds the credits. Upload one photo and only your own photos are used.
 - **AI photo analysis** — a vision model looks at your photos, describes them for the agent and
   writes a short alt text for each one.
 - **Built-in photo editor** — rotate photos, make them black & white or sepia, go back to the
@@ -282,6 +285,19 @@ still-running job when you come back.
 4. The AI sees the image list as part of every prompt and uses the photos in the design.
    Thumbnails appear above the preview. A photo can be deleted from the thumbnail strip.
 
+### No photos? Wikimedia Commons
+
+If a project has no uploaded photos, the AI names a subject for every photo ("Sydney Opera
+House") and the server replaces it with a real photo: first the main photo of the Wikipedia
+article, otherwise a search on Wikimedia Commons or another photo from the article. The photos are linked, not copied. Credits
+(author, licence, link) are added to the footer and rebuilt after every generation. If nothing
+fits, a placeholder with the subject is shown.
+
+As soon as **one** photo is uploaded, only uploaded photos are used. Wikimedia photos that are
+still on the site are replaced at the next generation.
+
+An admin can switch this off (**Wikimedia photos**, see [LLM configuration](#llm-configuration)).
+
 ### AI photo analysis
 
 When photo analysis is on (see [LLM configuration](#llm-configuration)), a vision model looks at
@@ -342,6 +358,7 @@ Only administrators see the **Admin** tab in the header. The panel has four tabs
 | **API Key** | Needed for LM Studio remote access (and any OpenAI/Anthropic key). |
 | **Model Name** | Click **↻ Models** to fetch the model list from the endpoint (OpenAI `/v1/models`; Anthropic returns a curated list). You can also type a model manually with the **✎ Edit** toggle. |
 | **Wikipedia tools** | On/off — lets the AI research topics via `search_wikipedia` / `get_wikipedia_page` while building. |
+| **Wikimedia photos** | On/off — find real photos on Wikimedia Commons for projects without uploaded photos. On by default. |
 | **Photo analysis (AI vision)** | On/off — lets the AI look at uploaded photos. On by default. |
 | **Vision Model** | Optional model for the photo analysis only. Empty = use the model above. |
 | **System Prompt** | Optional extra instructions prepended to every generation. |
@@ -451,7 +468,8 @@ Sessions are cookie-based; the SPA pings `keepalive` every 5 minutes while logge
   and filenames are checked against path traversal, and project folders use random names so
   usernames never appear in URLs.
 - The app makes outbound requests only to the LLM endpoint you configure and (optionally) to
-  the public Wikipedia API.
+  the public Wikipedia and Wikimedia Commons APIs. Visitors of a site with Wikimedia photos load
+  those photos from Wikimedia.
 - Only `index.html` is written by the AI. `ValidateFileExtension` refuses any other filename in
   AI output, and every generated document must pass a structural completeness check before it
   is saved — a broken AI response never overwrites your site.

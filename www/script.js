@@ -984,6 +984,15 @@ function AdminPanel({ user, showToast, onLogout }) {
                 )
               )
             ),
+            h('div', { className: 'mb-5 p-4 rounded-xl', style: { background: 'rgba(59,130,246,0.06)', border: '1px solid rgba(59,130,246,0.2)' } },
+              h('label', { className: 'flex items-center gap-3 cursor-pointer' },
+                h('input', { type: 'checkbox', checked: config.enable_photo_search !== '0', onChange: e => setConfig({ ...config, enable_photo_search: e.target.checked ? '1' : '0' }), style: { width: 17, height: 17, accentColor: 'var(--accent)' } }),
+                h('div', null,
+                  h('span', { className: 'text-sm font-semibold text-white block' }, 'Wikimedia photos'),
+                  h('span', { className: 'text-xs', style: { color: 'var(--text-dim)' } }, 'Find real photos on Wikimedia Commons, with credits. Only used when no photos were uploaded')
+                )
+              )
+            ),
             h('h3', { className: 'text-lg font-semibold text-white mb-4 mt-2' }, 'Photo analysis (AI vision)'),
             h('div', { className: 'mb-5 p-4 rounded-xl', style: { background: 'rgba(59,130,246,0.06)', border: '1px solid rgba(59,130,246,0.2)' } },
               h('label', { className: 'flex items-center gap-3 cursor-pointer' },

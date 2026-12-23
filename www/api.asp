@@ -409,6 +409,7 @@ Function InitSchema(conn)
     ' Vision model: used to look at the uploaded photos (empty = use llm_model)
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('vision_model', '')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_image_analysis', '1')"
+    conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_photo_search', '1')"
 
     ' Email / SMTP settings (manageable from the admin panel)
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('public_url', 'http://localhost:8080')"
@@ -487,6 +488,7 @@ Sub EnsureMigrations(conn)
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('vision_model', '')"
     Err.Clear
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_image_analysis', '1')"
+    conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_photo_search', '1')"
     Err.Clear
     On Error Goto 0
 End Sub
@@ -934,7 +936,7 @@ Function HandleSaveConfig()
     configKeys = Array("llm_endpoint", "llm_model", "llm_api_key", "system_prompt", "enable_wikipedia", "llm_parameters", "enable_sections", "internal_url", _
                        "public_url", "smtp_host", "smtp_port", "smtp_user", "smtp_password", "smtp_from", "smtp_ssl", _
                        "reset_email_subject", "reset_email_body", "notify_email_subject", "notify_email_body", _
-                       "vision_model", "enable_image_analysis")
+                       "vision_model", "enable_image_analysis", "enable_photo_search")
     For i = 0 To UBound(configKeys)
         key = configKeys(i)
         If body.Exists(key) Then
@@ -2355,6 +2357,10 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
     Dim fullPrompt, wikienabled
     wikienabled = (enableWikipedia = "1")
 
+    ' Real photos from Wikimedia: only used when the user uploaded no photos
+    Dim photoSearchOn
+    photoSearchOn = (GetConfigValue("enable_photo_search") <> "0")
+
     ' Collect image paths (relative: img/...) from the project's img folder
     Dim imgUrls, imgDir
     imgDir = projectDir & "img\"
@@ -2392,7 +2398,7 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
         End If
     Next
 
-    fullPrompt = buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imgNotes, heroImg)
+    fullPrompt = buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imgNotes, heroImg, photoSearchOn)
 
     ' LLM call with up to 2 retries (3 attempts total). Accepts a complete
     ' document first (even when it echoes old ID markers), otherwise merges
@@ -2578,6 +2584,8 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
 
     ' Autonome owns all IDs: strip any echoed markers and re-tag the whole
     ' document with fresh <!--ID:n-->...<!--/ID:n--> numbers.
+    ' Before that: real photos + credits, or only the user's own photos.
+    newIndexContent = FinishSitePhotos(StripIdMarkers(newIndexContent), existingIndex, imgUrls, photoSearchOn)
     newIndexContent = TagDocument(StripIdMarkers(newIndexContent))
     If Not HtmlSkeletonOk(newIndexContent) Then
         res.Add "ok", False
@@ -3097,7 +3105,7 @@ Function GetImageUrls(imgDir)
     On Error Goto 0
 End Function
 
-Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imageNotes, heroImage)
+Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imageNotes, heroImage, photoSearchOn)
     Dim sb
     sb = ""
 
@@ -3164,9 +3172,18 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
     sb = sb & "- Before answering, check every href and every button in your output against these rules and fix any violation." & vbCrLf & vbCrLf
 
     sb = sb & "IMAGE STRATEGY:" & vbCrLf
-    sb = sb & "1. In case uploaded imagelinks are provided below, use them (RELATIVE paths EXACTLY as written, e.g. src=""img/photo.jpg"")!" & vbCrLf
-    sb = sb & "2. In case NO uploaded images are provided, or only 1 or 2, attempt to use real, working URLs for public domain or hotlink-friendly photos where contextually appropriate." & vbCrLf
-    sb = sb & "3. If real images are unavailable, use reliable placeholders like https://picsum.photos/800/600 or https://placehold.co/800x600." & vbCrLf
+    If Len(imgUrls) > 0 Then
+        sb = sb & "1. The user uploaded photos (AVAILABLE IMAGES above): use ONLY those photos, with their RELATIVE paths EXACTLY as written, e.g. src=""img/photo.jpg""." & vbCrLf
+        sb = sb & "2. NEVER use any other photo: no Wikimedia, Unsplash, picsum.photos or other external image URLs. If the existing site still contains external photos, remove them or replace them with the uploaded photos." & vbCrLf
+        sb = sb & "3. Few photos? Do not repeat the same photo everywhere: design the other sections without photos (typography, colors, gradients, inline SVG, Bootstrap Icons)." & vbCrLf
+    ElseIf photoSearchOn Then
+        sb = sb & "1. The user did not upload photos. The system finds REAL photos for you: wherever a photo belongs, write photo-search: followed by the subject as the image URL, e.g. <img src=""photo-search:Sydney Opera House"" alt=""...""> or background-image: url('photo-search:Uluru')." & vbCrLf
+        sb = sb & "2. The subject is ALWAYS in ENGLISH, 1 to 5 words, and names one concrete thing that is visible in the photo. The exact title of an English Wikipedia article works best (a place, building, animal, dish, object, activity). No adjectives, moods, quotes or apostrophes. If a name has several meanings, add the place: Twelve Apostles (Victoria), not Twelve Apostles. Use a DIFFERENT subject for every photo and make the alt text match the subject." & vbCrLf
+        sb = sb & "3. NEVER invent image URLs and never use picsum.photos or Unsplash. Keep https://upload.wikimedia.org and https://thumb.wikimedia.org photos that are already on the existing site, unless the user wants other photos. Do NOT write photo credits: the system adds them (leave out the element with id=""autonome-photo-credits"")." & vbCrLf
+    Else
+        sb = sb & "1. The user did not upload photos. Use real, working URLs for public domain or hotlink-friendly photos where contextually appropriate." & vbCrLf
+        sb = sb & "2. If real images are unavailable, use reliable placeholders like https://placehold.co/800x600." & vbCrLf
+    End If
     sb = sb & "4. ALWAYS include an onerror attribute on every <img> tag as a fallback for broken links (e.g., onerror=""this.onerror=null;this.src='https://placehold.co/800x600?text=Image+Not+Found';"")." & vbCrLf
     sb = sb & "5. For UI elements, icons, and logos, use inline SVGs or Bootstrap Icons." & vbCrLf
     sb = sb & "6. For gallery-sections, use lightbox to display an image or video in a full-screen overlay." & vbCrLf & vbCrLf
@@ -3304,6 +3321,8 @@ Function BuildAnthropicReqBody(model, prompt, params)
     If Len(params) > 0 Then
         sb = sb & ", " & params
     End If
+    ' Anthropic requires max_tokens; a complete website needs a generous limit
+    If InStr(1, params, """max_tokens""", 1) = 0 Then sb = sb & ", ""max_tokens"": 32000"
     sb = sb & ", ""messages"": [{""role"": ""user"", ""content"": """ & EscapeJsonString(prompt) & """}]"
     sb = sb & "}"
     BuildAnthropicReqBody = sb
@@ -3314,7 +3333,7 @@ Function IsAnthropicEndpoint(endpoint)
 End Function
 
 Function AnthropicExtractText(parsed)
-    Dim out, arr, i, blk
+    Dim out, arr, blk
     out = ""
     If Not IsObject(parsed) Then
         AnthropicExtractText = ""
@@ -3324,29 +3343,16 @@ Function AnthropicExtractText(parsed)
         AnthropicExtractText = ""
         Exit Function
     End If
-    Set arr = parsed("content")
-    ' content is array-like Dictionary with numeric keys (0,1...) or Collection
+    ' content is a list of blocks (no Set): only the text blocks are the answer
     On Error Resume Next
-    For i = 0 To arr.Count - 1
-        Set blk = arr(i)
+    arr = parsed("content")
+    For Each blk In arr
         If IsObject(blk) Then
-            If blk.Exists("type") Then
-                If blk("type") = "text" And blk.Exists("text") Then
-                    If Not IsNull(blk("text")) Then out = out & CStr(blk("text"))
-                End If
+            If blk("type") = "text" And blk.Exists("text") Then
+                If Not IsNull(blk("text")) Then out = out & CStr(blk("text"))
             End If
         End If
     Next
-    ' Fallback: iterate via For Each in case Count is not reliable
-    If Len(out) = 0 Then
-        For Each blk In arr
-            If IsObject(blk) Then
-                If blk.Exists("text") Then
-                    If Not IsNull(blk("text")) Then out = out & CStr(blk("text"))
-                End If
-            End If
-        Next
-    End If
     On Error Goto 0
     AnthropicExtractText = out
 End Function
@@ -4033,9 +4039,9 @@ Function WikipediaSearch(query)
     If IsObject(parsed) Then
         If parsed.Exists("query") Then
             If parsed("query").Exists("search") Then
-                Set pages = parsed("query")("search")
+                pages = parsed("query")("search") ' a list: no Set
                 result = "["
-                For i = 0 To pages.Count - 1
+                For i = 0 To UBound(pages)
                     If i > 0 Then result = result & ","
                     result = result & "{""title"":""" & EscapeJsonString(CStr(pages(i)("title"))) & """,""snippet"":""" & EscapeJsonString(StripHtml(CStr(pages(i)("snippet")))) & """}"
                 Next
@@ -4096,6 +4102,558 @@ Function WikipediaGetPage(title)
 
     WikipediaGetPage = """Page not found"""
     On Error Goto 0
+End Function
+
+' =================== REAL PHOTOS (WIKIMEDIA) ===================
+' Without uploaded photos the AI writes "photo-search:<subject>" wherever a photo
+' belongs. The server replaces that with a real photo from Wikimedia Commons and
+' adds the credits. As soon as the user uploads one photo, only uploads are used.
+
+' GET a JSON answer from a MediaWiki API. Returns the parsed object or Nothing;
+' httpStatus tells the caller about rate limits (429).
+Function WikimediaGet(url, ByRef httpStatus)
+    Dim xmlhttp, parsed
+    Set WikimediaGet = Nothing
+    httpStatus = 0
+    On Error Resume Next
+    Set xmlhttp = Server.CreateObject("MSXML2.ServerXMLHTTP")
+    xmlhttp.setTimeouts 10000, 10000, 10000, 15000
+    xmlhttp.Open "GET", url, False
+    xmlhttp.setRequestHeader "User-Agent", "ASPPY_AI_Builder/1.0"
+    xmlhttp.Send
+    If Err.Number = 0 Then
+        httpStatus = xmlhttp.Status
+        If httpStatus = 200 Then
+            Set parsed = ASPPY.JSON.Decode(xmlhttp.responseText)
+            If Err.Number = 0 And IsObject(parsed) Then Set WikimediaGet = parsed
+        End If
+    End If
+    Err.Clear
+    On Error Goto 0
+End Function
+
+' Drop the query string and keep the url safe inside quotes
+Function CleanPhotoUrl(u)
+    Dim s, p
+    s = "" & u
+    p = InStr(s, "?")
+    If p > 0 Then s = Left(s, p - 1)
+    s = Replace(Replace(Replace(Replace(s, "'", "%27"), """", "%22"), "(", "%28"), ")", "%29")
+    If Left(LCase(s), 8) <> "https://" Then s = ""
+    CleanPhotoUrl = s
+End Function
+
+' The (percent-encoded) Commons file name inside a Wikimedia image url, or ""
+Function CommonsFileKey(u)
+    Dim s, parts, n, i
+    CommonsFileKey = ""
+    s = CleanPhotoUrl(u)
+    If InStr(1, s, "wikimedia.org/wikipedia/commons/", 1) = 0 Then Exit Function
+    parts = Split(s, "/")
+    n = UBound(parts)
+    For i = 0 To n
+        If parts(i) = "thumb" Then
+            If i + 3 <= n Then CommonsFileKey = parts(i + 3)
+            Exit Function
+        End If
+    Next
+    CommonsFileKey = parts(n)
+End Function
+
+Function IsJpegName(n)
+    Dim e
+    e = LCase("" & n)
+    IsJpegName = (Right(e, 4) = ".jpg" Or Right(e, 5) = ".jpeg")
+End Function
+
+' Position just after the value that starts at startPos (a url in an attribute,
+' in css url() or in a script string): it ends at the quote that opened it.
+Function PhotoValueEnd(html, startPos)
+    Dim opener, i, ch
+    opener = ""
+    If startPos > 1 Then opener = Mid(html, startPos - 1, 1)
+    If opener = "(" Then opener = ")"
+    If opener <> """" And opener <> "'" And opener <> ")" And opener <> "`" Then opener = ""
+    For i = startPos To Len(html)
+        ch = Mid(html, i, 1)
+        If ch = opener Or ch = "<" Or ch = ">" Or ch = vbCr Or ch = vbLf Then Exit For
+        If opener = "" Then
+            If ch = """" Or ch = "'" Or ch = ")" Or ch = "&" Or ch = " " Then Exit For
+        End If
+    Next
+    PhotoValueEnd = i
+End Function
+
+' All different values that start with prefix (case-insensitive), in page order
+Function CollectPhotoValues(html, prefix)
+    Dim found, p, e, v
+    Set found = Server.CreateObject("Scripting.Dictionary")
+    p = InStr(1, html, prefix, 1)
+    Do While p > 0
+        e = PhotoValueEnd(html, p)
+        v = Mid(html, p, e - p)
+        If Not found.Exists(v) Then found.Add v, v
+        If e <= p Then e = p + 1
+        p = InStr(e, html, prefix, 1)
+    Loop
+    Set CollectPhotoValues = found
+End Function
+
+' Replace every value that starts with prefix; map: value -> replacement
+Function ReplacePhotoValues(html, prefix, map)
+    Dim out, pos, p, e, v
+    out = ""
+    pos = 1
+    p = InStr(1, html, prefix, 1)
+    Do While p > 0
+        e = PhotoValueEnd(html, p)
+        If e <= p Then e = p + 1
+        v = Mid(html, p, e - p)
+        out = out & Mid(html, pos, p - pos)
+        If map.Exists(v) Then
+            out = out & map(v)
+        Else
+            out = out & v
+        End If
+        pos = e
+        p = InStr(e, html, prefix, 1)
+    Loop
+    ReplacePhotoValues = out & Mid(html, pos)
+End Function
+
+' "photo-search:Sydney%20Opera_House" -> "Sydney Opera House"
+Function PhotoSearchTerm(v)
+    Dim s
+    s = Mid(v, Len("photo-search:") + 1)
+    s = Replace(Replace(Replace(s, "%20", " "), "_", " "), "+", " ")
+    s = Replace(Replace(Replace(s, "|", " "), "#", " "), "\", "")
+    PhotoSearchTerm = Trim(Left(s, 120))
+End Function
+
+' One request: the lead photo of the Wikipedia article about every subject.
+' Fills urls: term -> photo url
+Sub FindArticlePhotos(terms, urls)
+    Dim t, titles, n, parsed, st, q, hop, key, page, moved, photos, cur, i
+    titles = ""
+    n = 0
+    For Each t In terms
+        If n < 50 Then
+            If n > 0 Then titles = titles & "%7C"
+            titles = titles & Server.URLEncode(t)
+            n = n + 1
+        End If
+    Next
+    If n = 0 Then Exit Sub
+    Set parsed = WikimediaGet("https://en.wikipedia.org/w/api.php?action=query&format=json&redirects=1&prop=pageimages&piprop=name%7Cthumbnail%7Coriginal&pithumbsize=1280&pilimit=50&titles=" & titles, st)
+    If parsed Is Nothing Then Exit Sub
+    If Not parsed.Exists("query") Then Exit Sub
+    Set q = parsed("query")
+    Set moved = Server.CreateObject("Scripting.Dictionary")
+    Set photos = Server.CreateObject("Scripting.Dictionary")
+    If q.Exists("normalized") Then
+        For Each hop In q("normalized")
+            If Not moved.Exists("n:" & hop("from")) Then moved.Add "n:" & hop("from"), hop("to")
+        Next
+    End If
+    If q.Exists("redirects") Then
+        For Each hop In q("redirects")
+            If Not moved.Exists("r:" & hop("from")) Then moved.Add "r:" & hop("from"), hop("to")
+        Next
+    End If
+    If q.Exists("pages") Then
+        For Each key In q("pages")
+            Set page = q("pages")(key)
+            If page.Exists("thumbnail") And page.Exists("original") Then
+                If page("original")("width") >= 1000 And IsJpegName(CommonsFileKey(page("original")("source"))) Then
+                    photos(page("title")) = CleanPhotoUrl(page("thumbnail")("source"))
+                End If
+            End If
+        Next
+    End If
+    For Each t In terms
+        cur = t
+        If moved.Exists("n:" & cur) Then cur = moved("n:" & cur)
+        For i = 1 To 3
+            If moved.Exists("r:" & cur) Then cur = moved("r:" & cur)
+        Next
+        If photos.Exists(cur) Then
+            If Len(photos(cur)) > 0 Then urls(t) = photos(cur)
+        End If
+    Next
+End Sub
+
+' Search Commons for one subject; used: file keys that are already on the page.
+' Returns "" when nothing fits. state: "ok", "busy" (try again) or "stop" (rate limit)
+Function SearchCommonsPhoto(term, used, ByRef state)
+    SearchCommonsPhoto = PickPhoto("https://commons.wikimedia.org/w/api.php?action=query&format=json&generator=search&gsrnamespace=6&gsrlimit=15&prop=imageinfo&iiprop=url%7Csize%7Cmime%7Cextmetadata&iiextmetadatafilter=Artist%7CLicenseShortName%7CLicenseUrl&iiurlwidth=1280&gsrsearch=" & Server.URLEncode(term & " filetype:bitmap"), term, used, state)
+End Function
+
+' Backup when the search is busy: another photo from the Wikipedia article itself
+Function FindPhotoInArticle(term, used, ByRef state)
+    FindPhotoInArticle = PickPhoto("https://en.wikipedia.org/w/api.php?action=query&format=json&redirects=1&generator=images&gimlimit=50&prop=imageinfo&iiprop=url%7Csize%7Cmime%7Cextmetadata&iiextmetadatafilter=Artist%7CLicenseShortName%7CLicenseUrl&iiurlwidth=1280&titles=" & Server.URLEncode(term), term, used, state)
+End Function
+
+' Best usable photo in the answer of a MediaWiki image query
+Function PickPhoto(url, term, used, ByRef state)
+    Dim parsed, st, key, page, info, fk, score, best, word
+    PickPhoto = ""
+    state = "ok"
+    Set parsed = WikimediaGet(url, st)
+    If parsed Is Nothing Then
+        state = "stop"
+        Exit Function
+    End If
+    If parsed.Exists("error") Then
+        state = "busy"
+        Exit Function
+    End If
+    If Not parsed.Exists("query") Then Exit Function
+    best = 1000000
+    For Each key In parsed("query")("pages")
+        Set page = parsed("query")("pages")(key)
+        If page.Exists("imageinfo") Then
+            For Each info In page("imageinfo")
+                fk = CommonsFileKey(info("url"))
+                If info("mime") = "image/jpeg" And info("width") >= 1000 And Len(fk) > 0 And Not used.Exists(fk) Then
+                    ' Search order (or: the subject in the file name), landscape first
+                    score = 0
+                    If page.Exists("index") Then
+                        score = CLng(page("index"))
+                    Else
+                        For Each word In Split(term, " ")
+                            If Len(word) > 3 And InStr(1, fk, word, 1) = 0 Then score = score + 10
+                        Next
+                    End If
+                    If info("height") > info("width") Then score = score + 1000
+                    If score < best Then
+                        best = score
+                        PickPhoto = CleanPhotoUrl(info("thumburl"))
+                        RememberPhotoCredit info
+                    End If
+                End If
+            Next
+        End If
+    Next
+End Function
+
+' Replace every photo-search:<subject> by a real photo
+Function ResolvePhotoSearches(html)
+    Dim values, v, t, terms, urls, used, map, pass, state, requests, fk, u, stopped, first
+    ResolvePhotoSearches = html
+    Set values = CollectPhotoValues(html, "photo-search:")
+    If values.Count = 0 Then Exit Function
+    Set terms = Server.CreateObject("Scripting.Dictionary")
+    Set urls = Server.CreateObject("Scripting.Dictionary")
+    Set used = Server.CreateObject("Scripting.Dictionary")
+    Set map = Server.CreateObject("Scripting.Dictionary")
+    For Each v In values
+        t = PhotoSearchTerm(v)
+        If Len(t) > 0 And Not terms.Exists(t) Then terms.Add t, t
+    Next
+    ' Photos that are already on the page may not be used twice
+    For Each v In CollectPhotoValues(html, "https://upload.wikimedia.org/")
+        used(CommonsFileKey(v)) = "page"
+    Next
+    For Each v In CollectPhotoValues(html, "https://thumb.wikimedia.org/")
+        used(CommonsFileKey(v)) = "page"
+    Next
+
+    FindArticlePhotos terms, urls
+
+    ' Two subjects with the same photo: only the first one keeps it for now
+    Set first = Server.CreateObject("Scripting.Dictionary")
+    For Each t In terms
+        If urls.Exists(t) Then
+            fk = CommonsFileKey(urls(t))
+            If Not used.Exists(fk) Then
+                used.Add fk, t
+                first.Add t, urls(t)
+            End If
+        End If
+    Next
+
+    ' Credits first: later requests may run into the rate limit of Wikimedia
+    LoadPhotoCredits used
+
+    ' Search for the rest. The search is often busy, so go round a few times,
+    ' but keep the number of requests low.
+    requests = 0
+    stopped = False
+    For pass = 1 To 2
+        For Each t In terms
+            If Not first.Exists(t) And requests < 10 And Not stopped Then
+                requests = requests + 1
+                u = SearchCommonsPhoto(t, used, state)
+                If state = "stop" Then
+                    stopped = True
+                ElseIf state = "ok" Then
+                    If Len(u) > 0 Then
+                        first.Add t, u
+                        used(CommonsFileKey(u)) = t
+                    ElseIf urls.Exists(t) Then
+                        first.Add t, urls(t)
+                    Else
+                        first.Add t, ""
+                    End If
+                End If
+            End If
+        Next
+    Next
+
+    ' Still nothing (search busy or no result)? Look inside the article.
+    requests = 0
+    stopped = False
+    For Each t In terms
+        u = ""
+        If first.Exists(t) Then u = first(t)
+        If Len(u) = 0 And Not urls.Exists(t) And requests < 8 And Not stopped Then
+            requests = requests + 1
+            u = FindPhotoInArticle(t, used, state)
+            If state = "stop" Then stopped = True
+            If Len(u) > 0 Then
+                first(t) = u
+                used(CommonsFileKey(u)) = t
+            End If
+        End If
+    Next
+
+    For Each v In values
+        t = PhotoSearchTerm(v)
+        u = ""
+        If first.Exists(t) Then u = first(t)
+        If Len(u) = 0 And urls.Exists(t) Then u = urls(t)
+        ' An honest placeholder is better than a random photo
+        If Len(u) = 0 Then u = "https://placehold.co/1280x800?text=" & Replace(Replace(Server.URLEncode(t), "'", "%27"), ")", "%29")
+        map(v) = u
+    Next
+    ResolvePhotoSearches = ReplacePhotoValues(html, "photo-search:", map)
+End Function
+
+' Uploaded photos replace every photo that did not come from the user
+Function UseOnlyUploadedPhotos(html, imgUrls)
+    Dim ups, up, list, n, prefix, v, map, s
+    s = html
+    ups = Split(Replace(imgUrls, vbCr, ""), vbLf)
+    Set list = Server.CreateObject("Scripting.Dictionary")
+    For Each up In ups
+        If Len(Trim(up)) > 0 Then list.Add list.Count, Replace(Trim(up), "'", "%27")
+    Next
+    If list.Count > 0 Then
+        n = 0
+        For Each prefix In Array("photo-search:", "https://upload.wikimedia.org/", "https://thumb.wikimedia.org/", "https://picsum.photos/")
+            Set map = Server.CreateObject("Scripting.Dictionary")
+            For Each v In CollectPhotoValues(s, prefix)
+                map(v) = list(n Mod list.Count)
+                n = n + 1
+            Next
+            If map.Count > 0 Then s = ReplacePhotoValues(s, prefix, map)
+        Next
+    End If
+    UseOnlyUploadedPhotos = s
+End Function
+
+Function RemovePhotoCredits(html)
+    Dim s, p, a, b
+    s = html
+    p = InStr(1, s, "id=""autonome-photo-credits""", 1)
+    Do While p > 0
+        a = InStrRev(s, "<div", p, 1)
+        b = InStr(p, s, "</div>", 1)
+        If a = 0 Or b = 0 Then Exit Do
+        s = Left(s, a - 1) & Mid(s, b + 6)
+        p = InStr(1, s, "id=""autonome-photo-credits""", 1)
+    Loop
+    RemovePhotoCredits = s
+End Function
+
+Function PlainMeta(meta, name)
+    Dim s
+    PlainMeta = ""
+    If Not meta.Exists(name) Then Exit Function
+    s = "" & meta(name)("value")
+    s = StripHtml(s)
+    s = Replace(Replace(Replace(s, vbCr, " "), vbLf, " "), vbTab, " ")
+    s = Replace(Replace(Replace(s, "&nbsp;", " "), "&quot;", """"), "&#039;", "'")
+    s = Replace(Replace(Replace(Replace(s, "&#39;", "'"), "&lt;", "<"), "&gt;", ">"), "&amp;", "&")
+    Do While InStr(s, "  ") > 0
+        s = Replace(s, "  ", " ")
+    Loop
+    s = Trim(s)
+    If Len(s) > 80 Then s = Left(s, 77) & "..."
+    PlainMeta = s
+End Function
+
+' Credit html (author, licence) per Commons file, filled while photos are chosen
+Dim photoCredits
+Set photoCredits = Server.CreateObject("Scripting.Dictionary")
+
+Sub RememberPhotoCredit(info)
+    Dim fk, meta, artist, lic, licUrl, licTxt, credit
+    If Not info.Exists("extmetadata") Then Exit Sub
+    fk = CommonsFileKey(info("url"))
+    If Len(fk) = 0 Then Exit Sub
+    Set meta = info("extmetadata")
+    artist = PlainMeta(meta, "Artist")
+    lic = PlainMeta(meta, "LicenseShortName")
+    licUrl = PlainMeta(meta, "LicenseUrl")
+    If Left(licUrl, 7) = "http://" Then licUrl = "https://" & Mid(licUrl, 8)
+    licTxt = Server.HTMLEncode(lic)
+    If Len(lic) > 0 And Left(licUrl, 8) = "https://" Then licTxt = "<a href=""" & Server.HTMLEncode(licUrl) & """ target=""_blank"" rel=""noopener"" style=""color:inherit"">" & licTxt & "</a>"
+    credit = Server.HTMLEncode(artist)
+    If Len(credit) > 0 And Len(licTxt) > 0 Then credit = credit & ", "
+    photoCredits(fk) = credit & licTxt
+End Sub
+
+' Keep the credits of the previous version, so they never depend on the network
+Sub RememberOldCredits(html)
+    Dim p, e, q, fk, box, mark
+    p = InStr(1, html, "id=""autonome-photo-credits""", 1)
+    If p = 0 Then Exit Sub
+    e = InStr(p, html, "</details>", 1)
+    If e = 0 Then Exit Sub
+    box = Mid(html, p, e - p) & " &middot; "
+    mark = "commons.wikimedia.org/wiki/File:"
+    p = InStr(1, box, mark, 1)
+    Do While p > 0
+        p = p + Len(mark)
+        q = InStr(p, box, Chr(34))
+        e = InStr(p, box, "</a> (", 1)
+        If q = 0 Then Exit Do
+        fk = Mid(box, p, q - p)
+        q = InStr(p, box, " &middot; ", 1)
+        If e > 0 And e < q Then
+            If Mid(box, q - 1, 1) = ")" And Not photoCredits.Exists(fk) Then photoCredits.Add fk, Mid(box, e + 6, q - e - 7)
+        End If
+        p = InStr(q, box, mark, 1)
+    Loop
+End Sub
+
+' Look up author + licence of the files (keys) that are not known yet
+Sub LoadPhotoCredits(files)
+    Dim host, fk, titles, n, parsed, st, key, info
+    ' The same files are available through both sites: the second is the backup
+    For Each host In Array("commons.wikimedia.org", "en.wikipedia.org")
+        titles = ""
+        n = 0
+        For Each fk In files
+            If n < 50 And Len(fk) > 0 And Not photoCredits.Exists(fk) Then
+                If n > 0 Then titles = titles & "%7C"
+                titles = titles & "File%3A" & Replace(Replace(fk, "+", "%2B"), "&", "%26")
+                n = n + 1
+            End If
+        Next
+        If n = 0 Then Exit Sub
+        Set parsed = WikimediaGet("https://" & host & "/w/api.php?action=query&format=json&prop=imageinfo&iiprop=url%7Cextmetadata&iiextmetadatafilter=Artist%7CLicenseShortName%7CLicenseUrl&titles=" & titles, st)
+        If Not parsed Is Nothing Then
+            If parsed.Exists("query") Then
+                For Each key In parsed("query")("pages")
+                    If parsed("query")("pages")(key).Exists("imageinfo") Then
+                        For Each info In parsed("query")("pages")(key)("imageinfo")
+                            RememberPhotoCredit info
+                        Next
+                    End If
+                Next
+            End If
+        End If
+    Next
+End Sub
+
+' Credits for every Wikimedia photo on the page, rebuilt after each generation
+Function ApplyPhotoCredits(html)
+    Dim s, files, v, fk, lines, label, box, p, lang, link
+    s = RemovePhotoCredits(html)
+    ApplyPhotoCredits = s
+    Set files = Server.CreateObject("Scripting.Dictionary")
+    For Each v In CollectPhotoValues(s, "https://upload.wikimedia.org/")
+        fk = CommonsFileKey(v)
+        If Len(fk) > 0 And Not files.Exists(fk) Then files.Add fk, ""
+    Next
+    For Each v In CollectPhotoValues(s, "https://thumb.wikimedia.org/")
+        fk = CommonsFileKey(v)
+        If Len(fk) > 0 And Not files.Exists(fk) Then files.Add fk, ""
+    Next
+    If files.Count = 0 Then Exit Function
+
+    LoadPhotoCredits files
+
+    lines = ""
+    For Each fk In files
+        label = fk
+        On Error Resume Next
+        label = FileBaseName(DecodeUtf8Percent(fk))
+        Err.Clear
+        On Error Goto 0
+        label = Replace(label, "_", " ")
+        If Len(label) > 70 Then label = Left(label, 67) & "..."
+        If Len(lines) > 0 Then lines = lines & " &middot; "
+        link = "<a href=""https://commons.wikimedia.org/wiki/File:" & fk & """ target=""_blank"" rel=""noopener"" style=""color:inherit"">" & Server.HTMLEncode(label) & "</a>"
+        lines = lines & link
+        If photoCredits.Exists(fk) Then
+            If Len(photoCredits(fk)) > 0 Then lines = lines & " (" & photoCredits(fk) & ")"
+        End If
+    Next
+
+    lang = ""
+    p = InStr(1, s, "<html", 1)
+    If p > 0 Then lang = LCase(Left(GetTagAttr(Mid(s, p, InStr(p, s, ">") - p + 1), "lang"), 2))
+    Select Case lang
+        Case "nl": label = "Fotocredits"
+        Case "fr": label = "Cr&eacute;dits photo"
+        Case "de": label = "Bildnachweis"
+        Case "es": label = "Cr&eacute;ditos de las fotos"
+        Case Else: label = "Photo credits"
+    End Select
+    box = "<div id=""autonome-photo-credits"" class=""container text-center py-3"" style=""font-size:.75rem;opacity:.75;overflow-wrap:anywhere""><details><summary>" & label & " (Wikimedia Commons)</summary>" & lines & "</details></div>"
+
+    p = InStrRev(s, "</footer>", -1, 1)
+    If p = 0 Then p = InStrRev(s, "</body>", -1, 1)
+    If p > 0 Then ApplyPhotoCredits = Left(s, p - 1) & box & vbCrLf & Mid(s, p)
+End Function
+
+' Percent-encoded UTF-8 -> text
+Function DecodeUtf8Percent(v)
+    Dim i, b, out, code, more
+    out = ""
+    i = 1
+    Do While i <= Len(v)
+        If Mid(v, i, 1) = "%" And i + 2 <= Len(v) Then
+            b = CLng("&H" & Mid(v, i + 1, 2))
+            i = i + 3
+            If b < 128 Then
+                code = b: more = 0
+            ElseIf b >= 240 Then
+                code = b And 7: more = 3
+            ElseIf b >= 224 Then
+                code = b And 15: more = 2
+            Else
+                code = b And 31: more = 1
+            End If
+            Do While more > 0 And Mid(v, i, 1) = "%"
+                code = code * 64 + (CLng("&H" & Mid(v, i + 1, 2)) And 63)
+                i = i + 3
+                more = more - 1
+            Loop
+            out = out & ChrW(code)
+        Else
+            out = out & Mid(v, i, 1)
+            i = i + 1
+        End If
+    Loop
+    DecodeUtf8Percent = out
+End Function
+
+' Final photo step of every generation
+Function FinishSitePhotos(html, previousHtml, imgUrls, photoSearchOn)
+    Dim s
+    RememberOldCredits previousHtml
+    If Len(imgUrls) > 0 Then
+        s = UseOnlyUploadedPhotos(html, imgUrls)
+    Else
+        ' Also when the search is off: a leftover photo-search: is never a valid url
+        s = html
+        If photoSearchOn Then s = ResolvePhotoSearches(s)
+    End If
+    FinishSitePhotos = ApplyPhotoCredits(s)
 End Function
 
 Function StripHtml(s)
