@@ -1,7 +1,10 @@
-// ====================== Autonome Agentic CMS - React SPA ======================
-const { useState, useEffect, useCallback, useRef } = React;
+﻿// ====================== Autonome Agentic CMS - React SPA ======================
+const { useState, useEffect, useCallback, useRef, useMemo } = React;
 
 // ====================== API HELPERS ======================
+// Called when the server rejects a request because the session expired.
+let sessionExpiredHandler = null;
+
 const api = async (action, method = 'GET', body = null) => {
   const opts = { method, headers: {} };
   if (method === 'POST') {
@@ -13,8 +16,15 @@ const api = async (action, method = 'GET', body = null) => {
     }
   }
   const res = await fetch(`api.asp?action=${action}`, opts);
-  const data = await res.json();
-  if (!data.success) throw new Error(data.error || 'Unknown error');
+  let data = null;
+  try { data = await res.json(); } catch (e) { data = null; }
+  if (res.status === 401) {
+    const err = new Error('Your session has expired. Please sign in again.');
+    err.code = 401;
+    if (sessionExpiredHandler) sessionExpiredHandler();
+    throw err;
+  }
+  if (!data || !data.success) throw new Error((data && data.error) || 'Unknown error');
   return data.data;
 };
 
@@ -30,7 +40,146 @@ const apiRaw = async (action, method = 'GET', body = null) => {
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
+// Shorten a string to a maximum length (the ellipsis counts towards the limit)
+const truncate = (value, max) => {
+  const s = value == null ? '' : String(value);
+  if (!max || s.length <= max) return s;
+  return s.slice(0, Math.max(1, max - 3)) + '...';
+};
+
+// Format a date coming from the API (SQLite datetime) for display
+const formatDateTime = (value) => {
+  if (!value) return '\u2014';
+  const d = new Date(String(value).replace(' ', 'T') + (String(value).length <= 19 ? 'Z' : ''));
+  if (isNaN(d.getTime())) return String(value);
+  return d.toLocaleString();
+};
+
+// Read an image (Blob) as a data url, downscaled so the request stays small
+const readImageAsDataUrl = (blob, maxDim) => new Promise((resolve, reject) => {
+  const limit = maxDim || 1280;
+  const reader = new FileReader();
+  reader.onerror = () => reject(new Error('Could not read the image'));
+  reader.onload = () => {
+    const dataUrl = reader.result;
+    if (!limit || !/^data:image\/(jpeg|png|webp|avif|bmp)/i.test(dataUrl)) return resolve(dataUrl);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, limit / Math.max(img.width || 1, img.height || 1));
+        if (scale >= 1) return resolve(dataUrl);
+        const w = Math.round((img.width || 1) * scale);
+        const hh = Math.round((img.height || 1) * scale);
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = hh;
+        canvas.getContext('2d').drawImage(img, 0, 0, w, hh);
+        resolve(canvas.toDataURL('image/jpeg', 0.82));
+      } catch (e) { resolve(dataUrl); }
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  };
+  reader.readAsDataURL(blob);
+});
+
+// Strip the upload timestamp (2026-10-20T18-04-18_) from a photo name
+const prettyImageName = (name) => {
+  const s = String(name == null ? '' : name);
+  const m = s.match(/^\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}_/);
+  return m ? s.slice(m[0].length) : s;
+};
+
+// Fetch an already uploaded image and return it as a (downscaled) data url
+const fetchImageAsDataUrl = async (url, maxDim) => {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error('Could not load ' + url);
+  const blob = await res.blob();
+  return readImageAsDataUrl(blob, maxDim);
+};
+
 const h = React.createElement;
+
+// ====================== PHOTO EDITING (rotate / black & white / sepia) ======================
+const PHOTO_EFFECTS = [
+  { id: 'none', label: 'Original colours' },
+  { id: 'grayscale', label: 'Black & white' },
+  { id: 'sepia', label: 'Sepia' }
+];
+
+const loadImageElement = (src) => new Promise((resolve, reject) => {
+  const img = new Image();
+  img.onload = () => resolve(img);
+  img.onerror = () => reject(new Error('Could not load the photo'));
+  img.src = src;
+});
+
+// Draw a photo rotated (0/90/180/270 degrees) with an optional effect on a new canvas.
+// opts.maxDim limits the longest side (preview), opts.maxWidth caps the width (1920px like an upload).
+const renderEditedPhoto = (img, rotation, effect, opts = {}) => {
+  const sw = img.naturalWidth || img.width || 1;
+  const sh = img.naturalHeight || img.height || 1;
+  const quarter = (((rotation || 0) % 360) + 360) % 360;
+  const swap = quarter === 90 || quarter === 270;
+  const ow = swap ? sh : sw;
+  const oh = swap ? sw : sh;
+  let scale = 1;
+  if (opts.maxDim) scale = Math.min(scale, opts.maxDim / Math.max(ow, oh));
+  if (opts.maxWidth) scale = Math.min(scale, opts.maxWidth / ow);
+  const cw = Math.max(1, Math.round(ow * scale));
+  const ch = Math.max(1, Math.round(oh * scale));
+  const canvas = document.createElement('canvas');
+  canvas.width = cw;
+  canvas.height = ch;
+  const ctx = canvas.getContext('2d');
+  if (opts.background) { ctx.fillStyle = opts.background; ctx.fillRect(0, 0, cw, ch); }
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.translate(cw / 2, ch / 2);
+  ctx.rotate(quarter * Math.PI / 180);
+  const dw = swap ? ch : cw;
+  const dh = swap ? cw : ch;
+  ctx.drawImage(img, -dw / 2, -dh / 2, dw, dh);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  // Pixel based (not ctx.filter) so it works the same in every browser
+  if (effect === 'grayscale' || effect === 'sepia') {
+    const data = ctx.getImageData(0, 0, cw, ch);
+    const px = data.data;
+    for (let i = 0; i < px.length; i += 4) {
+      const r = px[i], g = px[i + 1], b = px[i + 2];
+      if (effect === 'grayscale') {
+        const y = 0.299 * r + 0.587 * g + 0.114 * b;
+        px[i] = y; px[i + 1] = y; px[i + 2] = y;
+      } else {
+        px[i] = 0.393 * r + 0.769 * g + 0.189 * b;
+        px[i + 1] = 0.349 * r + 0.686 * g + 0.168 * b;
+        px[i + 2] = 0.272 * r + 0.534 * g + 0.131 * b;
+      }
+    }
+    ctx.putImageData(data, 0, 0);
+  }
+  return canvas;
+};
+
+// Keep the format where the browser can write it; gif -> png, bmp/avif -> jpg
+const photoOutputType = (filename) => {
+  const ext = String(filename).split('.').pop().toLowerCase();
+  if (ext === 'png' || ext === 'gif') return 'image/png';
+  if (ext === 'webp') return 'image/webp';
+  return 'image/jpeg';
+};
+
+const photoExtForType = (type, filename) => {
+  if (type === 'image/png') return 'png';
+  if (type === 'image/webp') return 'webp';
+  return String(filename).toLowerCase().endsWith('.jpeg') ? 'jpeg' : 'jpg';
+};
+
+const canvasToBlob = (canvas, type, quality) => new Promise((resolve, reject) => {
+  canvas.toBlob(b => (b ? resolve(b) : reject(new Error('Could not encode the photo'))), type, quality);
+});
+
+const withVersion = (url, v) => url + (url.indexOf('?') >= 0 ? '&' : '?') + 'v=' + encodeURIComponent(v == null ? '' : v);
 
 // ====================== APP ======================
 function App() {
@@ -51,13 +200,48 @@ function App() {
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);
 
-  // Keep session alive: ping every 5 minutes while logged in so sessions do not time out
+  // The session expired: send the user back to the login page (the route is kept)
+  useEffect(() => {
+    sessionExpiredHandler = () => {
+      setUser(null);
+      showToast('Your session expired - please sign in again', 'error');
+      if (window.location.hash !== '#/login') window.location.hash = '#/login';
+    };
+    return () => { sessionExpiredHandler = null; };
+  }, [showToast]);
+
+  // Keep session alive: the session is always refreshed, so a long generation
+  // (which can take a long time) never logs the user out.
   useEffect(() => {
     if (!user) return;
-    const iv = setInterval(() => {
-      api('keepalive').catch(() => {});
-    }, 5 * 60 * 1000);
-    return () => clearInterval(iv);
+    let timer = null;
+    let stopped = false;
+
+    const ping = async () => {
+      try { await api('keepalive'); } catch (e) { /* ignore network hiccups */ }
+    };
+    const schedule = (delay) => {
+      if (stopped) return;
+      timer = setTimeout(async () => {
+        await ping();
+        schedule(document.visibilityState === 'visible' ? 60000 : 5 * 60 * 1000);
+      }, delay);
+    };
+    const onWake = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (timer) clearTimeout(timer);
+      ping().then(() => schedule(60000));
+    };
+
+    schedule(20000);
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    return () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('focus', onWake);
+    };
   }, [user]);
 
   const handleLogin = (userData) => setUser(userData);
@@ -454,6 +638,7 @@ function UserDashboard({ user, showToast, onLogout }) {
   const [renameValue, setRenameValue] = useState('');
   const [notesId, setNotesId] = useState(null);
   const [notesValue, setNotesValue] = useState('');
+  const [shareProject, setShareProject] = useState(null);
 
   const loadProjects = useCallback(async () => {
     try { setProjects(await api('get_projects')); } catch (e) { showToast(e.message, 'error'); }
@@ -559,6 +744,11 @@ function UserDashboard({ user, showToast, onLogout }) {
                 title: 'Notes',
                 onClick: e => { e.stopPropagation(); setNotesId(p.id); setNotesValue(p.notes || ''); }
               }, 'Notes'),
+              p.folder && h('button', {
+                className: 'btn-ghost rounded-lg text-xs px-2 py-1',
+                title: 'Share link or QR code',
+                onClick: e => { e.stopPropagation(); setShareProject(p); }
+              }, 'Share'),
               h('button', {
                 className: 'btn-ghost rounded-lg text-xs px-2 py-1',
                 style: { color: 'var(--danger)' },
@@ -597,7 +787,8 @@ function UserDashboard({ user, showToast, onLogout }) {
             )
           )
         )
-      )
+      ),
+      shareProject && h(ShareModal, { project: shareProject, showToast, onClose: () => setShareProject(null) })
     )
   );
 }
@@ -610,6 +801,9 @@ function AdminPanel({ user, showToast, onLogout }) {
   const [configSaving, setConfigSaving] = useState(false);
   const [users, setUsers] = useState([]);
   const [usersLoading, setUsersLoading] = useState(false);
+  const [sites, setSites] = useState([]);
+  const [sitesLoading, setSitesLoading] = useState(false);
+  const [siteSort, setSiteSort] = useState({ key: '', dir: 'asc' });
   const [models, setModels] = useState([]);
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState('');
@@ -646,8 +840,15 @@ function AdminPanel({ user, showToast, onLogout }) {
     finally { setUsersLoading(false); }
   }, [showToast]);
 
+  const loadSites = useCallback(async () => {
+    setSitesLoading(true);
+    try { setSites(await api('admin_get_sites')); } catch (e) { showToast(e.message, 'error'); }
+    finally { setSitesLoading(false); }
+  }, [showToast]);
+
   useEffect(() => { loadConfig(); }, [loadConfig]);
   useEffect(() => { if (tab === 'users') loadUsers(); }, [tab, loadUsers]);
+  useEffect(() => { if (tab === 'sites') loadSites(); }, [tab, loadSites]);
 
   const handleSaveConfig = async (e) => {
     e.preventDefault();
@@ -667,7 +868,27 @@ function AdminPanel({ user, showToast, onLogout }) {
     } catch (e) { showToast(e.message, 'error'); }
   };
 
-  const userList = Array.isArray(users) ? users : Object.values(users);
+  const userList = useMemo(() => (Array.isArray(users) ? users : Object.values(users)), [users]);
+  const siteList = useMemo(() => (Array.isArray(sites) ? sites : Object.values(sites)), [sites]);
+
+  // Sort the sites on the clicked column (dates are stored as sortable
+  // "YYYY-MM-DD HH:MM:SS" strings, so a plain string compare is enough)
+  const siteSortLabels = { name: 'site', owner: 'owner', created_at: 'created', updated_at: 'last updated', url: 'url' };
+  const sortedSites = useMemo(() => {
+    if (!siteSort.key) return siteList;
+    const dir = siteSort.dir === 'desc' ? -1 : 1;
+    const key = siteSort.key;
+    return siteList.slice().sort((a, b) => {
+      const va = a[key] == null ? '' : String(a[key]);
+      const vb = b[key] == null ? '' : String(b[key]);
+      if (key === 'name' || key === 'owner') {
+        return va.localeCompare(vb, undefined, { sensitivity: 'base', numeric: true }) * dir;
+      }
+      if (va < vb) return -1 * dir;
+      if (va > vb) return 1 * dir;
+      return 0;
+    });
+  }, [siteList, siteSort]);
 
   const field = (label, hint, input) => h('div', { className: 'mb-5' },
     h('label', { className: 'section-label block mb-2' }, label),
@@ -691,13 +912,19 @@ function AdminPanel({ user, showToast, onLogout }) {
     className: 'w-full resize-y'
   });
 
-  const tabLabels = { config: '\u{1F9E0} LLM Configuration', email: '\u{1F4E7} Email settings', users: '\u{1F465} Users' };
+  const tabLabels = {
+    config: '\u{1F9E0} LLM Configuration',
+    email: '\u{1F4E7} Email settings',
+    users: '\u{1F465} Users',
+    sites: '\u{1F3D7} Sites'
+  };
+  const tabOrder = ['config', 'email', 'users', 'sites'];
 
   return h('div', { className: 'min-h-screen' },
     h(AppHeader, { user, onLogout, subtitle: 'Admin Panel' }),
     h('main', { className: 'max-w-4xl mx-auto p-6' },
-      h('div', { className: 'flex gap-2 mb-6 mt-2' },
-        ['config', 'email', 'users'].map(t => h('button', {
+      h('div', { className: 'flex flex-wrap gap-2 mb-6 mt-2' },
+        tabOrder.map(t => h('button', {
           key: t,
           onClick: () => setTab(t),
           className: `px-5 py-2.5 rounded-xl text-sm font-semibold transition-all ${tab === t ? 'gradient-btn text-white' : 'btn-ghost'}`
@@ -757,6 +984,18 @@ function AdminPanel({ user, showToast, onLogout }) {
                 )
               )
             ),
+            h('h3', { className: 'text-lg font-semibold text-white mb-4 mt-2' }, 'Photo analysis (AI vision)'),
+            h('div', { className: 'mb-5 p-4 rounded-xl', style: { background: 'rgba(59,130,246,0.06)', border: '1px solid rgba(59,130,246,0.2)' } },
+              h('label', { className: 'flex items-center gap-3 cursor-pointer' },
+                h('input', { type: 'checkbox', checked: config.enable_image_analysis !== '0', onChange: e => setConfig({ ...config, enable_image_analysis: e.target.checked ? '1' : '0' }), style: { width: 17, height: 17, accentColor: 'var(--accent)' } }),
+                h('div', null,
+                  h('span', { className: 'text-sm font-semibold text-white block' }, 'Let the AI look at uploaded photos'),
+                  h('span', { className: 'text-xs', style: { color: 'var(--text-dim)' } }, 'Before a website is built, the photos are shown to a vision model that describes them and writes a short alt text')
+                )
+              )
+            ),
+            field('Vision model (optional)', 'Leave empty to use the model above for the photo analysis. Only fill this in when you want a different (usually smaller) image model for the photos, e.g. gpt-4o-mini, llava, qwen2-vl.',
+              txt('vision_model', 'e.g. gpt-4o-mini')),
             field('System Prompt (optional)', null,
               area('system_prompt', 3, 'Extra instructions for the AI...')),
             field('Extra LLM Parameters (JSON, optional)', 'e.g. "temperature": 0.7, "max_tokens": 8192',
@@ -804,28 +1043,188 @@ function AdminPanel({ user, showToast, onLogout }) {
         )),
       tab === 'users' && (usersLoading ? h('div', { className: 'empty-state' }, h('div', { className: 'spinner mx-auto' }))
         : h('div', { className: 'card', style: { padding: 0, overflow: 'hidden' } },
-          h('table', { className: 'w-full text-sm' },
-            h('thead', null,
-              h('tr', { style: { borderBottom: '1px solid var(--border)', background: 'rgba(16,24,39,0.5)' } },
-                ['User', 'Email', 'Role', 'Created', 'Change role'].map(hd => h('th', { key: hd, className: 'text-left py-3.5 px-5', style: { color: 'var(--text-dim)' } }, hd))
-              )
-            ),
-            h('tbody', null,
-              userList.map(u => h('tr', { key: u.id, style: { borderBottom: '1px solid var(--border)' } },
-                h('td', { className: 'py-3.5 px-5 text-white font-medium' }, u.username),
-                h('td', { className: 'py-3.5 px-5 text-xs', style: { color: 'var(--text-dim)' } }, u.email || '\u2014'),
-                h('td', { className: 'py-3.5 px-5' }, h('span', { className: `badge ${u.role === 'admin' ? 'badge-admin' : 'badge-user'}` }, u.role)),
-                h('td', { className: 'py-3.5 px-5 text-xs', style: { color: 'var(--text-dim)' } }, new Date(u.created_at).toLocaleDateString()),
-                h('td', { className: 'py-3.5 px-5' },
-                  h('select', { value: u.role, onChange: e => handleRoleChange(u.id, e.target.value), className: 'text-xs py-1.5 px-3' },
-                    h('option', { value: 'user' }, 'User'),
-                    h('option', { value: 'admin' }, 'Admin')
-                  )
+          h('div', { className: 'overflow-x-auto' },
+            h('table', { className: 'w-full text-sm', style: { tableLayout: 'fixed', minWidth: 620 } },
+              h('thead', null,
+                h('tr', { style: { borderBottom: '1px solid var(--border)', background: 'rgba(16,24,39,0.5)' } },
+                  [
+                    { label: 'User', width: '24%' },
+                    { label: 'Email', width: '24%' },
+                    { label: 'Role', width: '12%' },
+                    { label: 'Created', width: '17%' },
+                    { label: 'Change role', width: '23%' }
+                  ].map(hd => h('th', { key: hd.label, className: 'text-left py-3.5 px-3', style: { color: 'var(--text-dim)', width: hd.width } }, hd.label))
                 )
-              ))
+              ),
+              h('tbody', null,
+                userList.map(u => h('tr', { key: u.id, style: { borderBottom: '1px solid var(--border)' } },
+                  h('td', { className: 'py-3.5 px-3 text-white font-medium', title: u.username },
+                    truncate(u.username, 28)),
+                  h('td', { className: 'py-3.5 px-3 text-xs', style: { color: 'var(--text-dim)' } },
+                    u.email
+                      ? h('a', { href: 'mailto:' + u.email, title: u.email, style: { color: 'var(--accent-2)', textDecoration: 'underline' } }, truncate(u.email, 28))
+                      : '\u2014'),
+                  h('td', { className: 'py-3.5 px-3' }, h('span', { className: `badge ${u.role === 'admin' ? 'badge-admin' : 'badge-user'}` }, u.role)),
+                  h('td', { className: 'py-3.5 px-3 text-xs whitespace-nowrap', style: { color: 'var(--text-dim)' } }, formatDateTime(u.created_at)),
+                  h('td', { className: 'py-3.5 px-3' },
+                    h('select', { value: u.role, onChange: e => handleRoleChange(u.id, e.target.value), className: 'text-xs py-1.5 px-2', style: { maxWidth: '100%' } },
+                      h('option', { value: 'user' }, 'User'),
+                      h('option', { value: 'admin' }, 'Admin')
+                    )
+                  )
+                ))
+              )
             )
           )
+        )),
+      tab === 'sites' && (sitesLoading ? h('div', { className: 'empty-state' }, h('div', { className: 'spinner mx-auto' }))
+        : h('div', { className: 'card', style: { padding: 0, overflow: 'hidden' } },
+          h('div', { className: 'flex items-center justify-between px-5 py-3.5', style: { borderBottom: '1px solid var(--border)' } },
+            h('span', { className: 'text-sm', style: { color: 'var(--text-dim)' } },
+              siteList.length + ' site' + (siteList.length === 1 ? '' : 's') + ' on this server'
+              + (siteSort.key ? ' \u00B7 sorted by ' + (siteSortLabels[siteSort.key] || siteSort.key) + ' (' + siteSort.dir + ')' : '')),
+            h('div', { className: 'flex items-center gap-2' },
+              siteSort.key && h('button', { onClick: () => setSiteSort({ key: '', dir: 'asc' }), className: 'btn-ghost px-3 py-1.5 rounded-lg text-xs' }, 'Clear sort'),
+              h('button', { onClick: loadSites, className: 'btn-ghost px-3 py-1.5 rounded-lg text-xs' }, '\u21BB Refresh')
+            )
+          ),
+          siteList.length === 0
+            ? h('div', { className: 'empty-state' }, h('p', { style: { color: 'var(--text-dim)' } }, 'No websites have been created yet.'))
+            : h('div', { className: 'overflow-x-auto', style: { maxHeight: '65vh', overflowY: 'auto' } },
+              h('table', { className: 'w-full text-sm', style: { tableLayout: 'fixed', minWidth: 640 } },
+                h('thead', null,
+                  h('tr', { style: { borderBottom: '1px solid var(--border)', background: 'rgba(16,24,39,0.5)' } },
+                    [
+                      { label: 'Site', width: '26%', key: 'name' },
+                      { label: 'Owner', width: '16%', key: 'owner' },
+                      { label: 'Created', width: '17%', key: 'created_at' },
+                      { label: 'Last updated', width: '19%', key: 'updated_at' },
+                      { label: 'URL', width: '22%', key: 'url' }
+                    ].map(hd => {
+                      const active = siteSort.key === hd.key;
+                      return h('th', {
+                        key: hd.key,
+                        onClick: () => setSiteSort({ key: hd.key, dir: active && siteSort.dir === 'asc' ? 'desc' : 'asc' }),
+                        title: 'Sort by ' + hd.label,
+                        className: 'text-left py-3.5 px-3 select-none cursor-pointer',
+                        style: { color: active ? 'var(--accent-2)' : 'var(--text-dim)', width: hd.width, userSelect: 'none' }
+                      },
+                        h('span', { className: 'inline-flex items-center gap-1' },
+                          hd.label,
+                          h('span', { style: { opacity: active ? 1 : 0.35, fontSize: 11 } },
+                            active ? (siteSort.dir === 'asc' ? '\u25B2' : '\u25BC') : '\u21C5')
+                        )
+                      );
+                    })
+                  )
+                ),
+                h('tbody', null,
+                  sortedSites.map(s => {
+                    const href = s.url ? (window.location.origin + s.url) : '#';
+                    return h('tr', { key: s.id, style: { borderBottom: '1px solid var(--border)' } },
+                      h('td', { className: 'py-3.5 px-3 text-white font-medium', title: s.name }, truncate(s.name, 40)),
+                      h('td', { className: 'py-3.5 px-3 text-xs', style: { color: 'var(--text-dim)' } }, s.owner ? truncate(s.owner, 20) : '\u2014'),
+                      h('td', { className: 'py-3.5 px-3 text-xs whitespace-nowrap', style: { color: 'var(--text-dim)' } }, formatDateTime(s.created_at)),
+                      h('td', { className: 'py-3.5 px-3 text-xs whitespace-nowrap', style: { color: 'var(--text-dim)' } }, formatDateTime(s.updated_at)),
+                      h('td', { className: 'py-3.5 px-3 text-xs truncate' },
+                        s.url
+                          ? h('a', { href, target: '_blank', rel: 'noopener noreferrer', title: href, style: { color: 'var(--accent-2)', textDecoration: 'underline' } }, s.folder ? '/sites/' + s.folder + '/' : s.url)
+                          : '\u2014')
+                    );
+                  })
+                )
+              )
+            )
         ))
+    )
+  );
+}
+
+// ====================== SHARE MODAL ======================
+// Share a project's public site: copy link, native share, mail/WhatsApp, QR code (api.qrserver.com)
+const SHARE_ICONS = {
+  copy: 'M9 9h10v10H9z M5 15V5h10',
+  share: 'M12 3v12 M7 8l5-5 5 5 M5 14v5h14v-5',
+  mail: 'M3 6h18v12H3z M3 7l9 6 9-6',
+  chat: 'M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.8A8 8 0 1 1 21 12z',
+  open: 'M14 4h6v6 M20 4l-9 9 M18 14v6H4V6h6',
+  download: 'M12 4v11 M7 10l5 5 5-5 M5 20h14',
+  link: 'M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1 M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1',
+  close: 'M6 6l12 12 M18 6L6 18'
+};
+const shareIcon = (name, size) => h('svg', {
+  width: size || 16, height: size || 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+  strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', style: { flexShrink: 0, display: 'block' }
+}, h('path', { d: SHARE_ICONS[name] }));
+
+const SHARE_BTN_STYLE = { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 8, height: 38, padding: '0 14px', lineHeight: 1, whiteSpace: 'nowrap', textDecoration: 'none' };
+
+function ShareModal({ project, showToast, onClose }) {
+  const url = window.location.origin + '/sites/' + project.folder + '/index.html';
+  const qrSrc = (size) => 'https://api.qrserver.com/v1/create-qr-code/?size=' + size + 'x' + size + '&margin=10&data=' + encodeURIComponent(url);
+  const canNativeShare = typeof navigator !== 'undefined' && !!navigator.share;
+  const fileBase = (project.folder || 'site').replace(/[^a-z0-9_-]+/gi, '-');
+
+  const nativeShare = () => { navigator.share({ title: project.name, url }).catch(() => {}); };
+
+  const downloadQr = async () => {
+    try {
+      const res = await fetch(qrSrc(1000));
+      const blob = await res.blob();
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'qr-' + fileBase + '.png';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    } catch (e) {
+      window.open(qrSrc(1000), '_blank');
+    }
+  };
+
+  // One button style for everything: icon + label, vertically centred, fixed height
+  const btn = (icon, label, props, primary) => h(props.href ? 'a' : 'button', Object.assign({
+    className: (primary ? 'gradient-btn text-white font-semibold' : 'btn-ghost') + ' rounded-lg text-sm',
+    style: SHARE_BTN_STYLE
+  }, props), shareIcon(icon), h('span', null, label));
+
+  const label = (text) => h('div', { className: 'section-label', style: { marginBottom: 8 } }, text);
+
+  return h('div', { className: 'modal d-block', tabIndex: -1, role: 'dialog', onClick: onClose },
+    h('div', { className: 'modal-dialog', style: { maxWidth: 460, margin: '60px auto', padding: 12, display: 'flex', justifyContent: 'center' }, onClick: e => e.stopPropagation() },
+      h('div', { className: 'modal-content', style: { width: '100%', padding: 20 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 16 } },
+          h('h3', { className: 'text-sm font-bold text-white', style: { margin: 0 } }, 'Share “' + project.name + '”'),
+          h('button', { onClick: onClose, className: 'btn-ghost rounded-lg', 'aria-label': 'Close', style: Object.assign({}, SHARE_BTN_STYLE, { width: 32, height: 32, padding: 0 }) }, shareIcon('close'))
+        ),
+
+        // Link
+        label('Link'),
+        h('div', { style: { display: 'flex', gap: 8, marginBottom: 10 } },
+          h('input', { type: 'text', readOnly: true, value: url, className: 'text-xs', onFocus: e => e.target.select(), style: { flex: 1, minWidth: 0, height: 38, fontFamily: 'Consolas, monospace' } }),
+          btn('copy', 'Copy', { onClick: () => copyToClipboard(url, showToast) }, true)
+        ),
+        h('div', { style: { display: 'grid', gap: 8, marginBottom: 20, gridTemplateColumns: 'repeat(' + (canNativeShare ? 4 : 3) + ', 1fr)' } },
+          canNativeShare && btn('share', 'Share', { onClick: nativeShare }),
+          btn('mail', 'Email', { href: 'mailto:?subject=' + encodeURIComponent(project.name) + '&body=' + encodeURIComponent(url) }),
+          btn('chat', 'WhatsApp', { href: 'https://wa.me/?text=' + encodeURIComponent(project.name + ' ' + url), target: '_blank', rel: 'noopener' }),
+          btn('open', 'Open', { href: url, target: '_blank', rel: 'noopener' })
+        ),
+
+        // QR code
+        label('QR code'),
+        h('div', { style: { display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 12 } },
+          h('div', { style: { background: '#fff', padding: 8, borderRadius: 12, lineHeight: 0 } },
+            h('img', { src: qrSrc(440), width: 200, height: 200, alt: 'QR code for ' + url, style: { width: 200, height: 200, display: 'block' } })
+          ),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'center' } },
+            btn('download', 'Download PNG', { onClick: downloadQr }, true),
+            btn('link', 'Copy QR link', { onClick: () => copyToClipboard(qrSrc(1000), showToast), title: 'Copy the URL of the QR image' })
+          ),
+          h('p', { className: 'text-xs', style: { color: 'var(--text-mute)', textAlign: 'center', margin: 0 } }, 'Scan to open the site on a phone. Generated by api.qrserver.com.')
+        )
+      )
     )
   );
 }
@@ -1018,6 +1417,162 @@ function BackupPreviewModal({ projectId, backupName, onClose, onRestore, restori
   );
 }
 
+// ====================== PHOTO EDITOR MODAL ======================
+function PhotoEditorModal({ image, projectId, showToast, onClose, onSaved, onHeroChange }) {
+  const [isHero, setIsHero] = useState(!!image.is_hero);
+  const [heroBusy, setHeroBusy] = useState(false);
+  const [rotation, setRotation] = useState(image.has_original ? (parseInt(image.edit_rotation, 10) || 0) : 0);
+  const [effect, setEffect] = useState(image.has_original ? (image.edit_effect || 'none') : 'none');
+  const [source, setSource] = useState(null);
+  const [previewUrl, setPreviewUrl] = useState('');
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  // Always edit from the untouched original, so effects never stack
+  useEffect(() => {
+    let alive = true;
+    const src = withVersion(image.has_original && image.original_url ? image.original_url : image.url, Date.now());
+    loadImageElement(src)
+      .then(img => { if (alive) setSource(img); })
+      .catch(e => { if (alive) setError(e.message); });
+    return () => { alive = false; };
+  }, [image]);
+
+  useEffect(() => {
+    if (!source) return;
+    try {
+      setPreviewUrl(renderEditedPhoto(source, rotation, effect, { maxDim: 900 }).toDataURL('image/jpeg', 0.85));
+    } catch (e) { setError(e.message); }
+  }, [source, rotation, effect]);
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape' && !saving) onClose(); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose, saving]);
+
+  const quarter = ((rotation % 360) + 360) % 360;
+  const unchanged = image.has_original
+    ? (quarter === (parseInt(image.edit_rotation, 10) || 0) && effect === (image.edit_effect || 'none'))
+    : (quarter === 0 && effect === 'none');
+
+  const send = async (fd, message) => {
+    setSaving(true);
+    try {
+      const res = await api('edit_image', 'POST', fd);
+      showToast(message);
+      onSaved(res);
+    } catch (e) {
+      showToast(e.message, 'error');
+      setSaving(false);
+    }
+  };
+
+  const baseForm = () => {
+    const fd = new FormData();
+    fd.append('project_id', projectId);
+    fd.append('filename', image.filename);
+    return fd;
+  };
+
+  const handleRestore = () => {
+    const fd = baseForm();
+    fd.append('restore', '1');
+    send(fd, 'Original photo restored');
+  };
+
+  const handleSave = async () => {
+    if (!source || unchanged) { onClose(); return; }
+    // Back to 0 degrees and no effect = simply the original again
+    if (quarter === 0 && effect === 'none') { handleRestore(); return; }
+    setSaving(true);
+    try {
+      const type = photoOutputType(image.filename);
+      const canvas = renderEditedPhoto(source, quarter, effect, { maxWidth: 1920, background: type === 'image/jpeg' ? '#ffffff' : null });
+      const blob = await canvasToBlob(canvas, type, 0.92);
+      const ext = photoExtForType(blob.type || type, image.filename);
+      const base = image.filename.replace(/\.[^.]+$/, '');
+      const fd = baseForm();
+      fd.append('rotation', String(quarter));
+      fd.append('effect', effect);
+      fd.append('file', blob, base + '.' + ext);
+      await send(fd, 'Photo saved');
+    } catch (e) {
+      showToast(e.message, 'error');
+      setSaving(false);
+    }
+  };
+
+  // Pick this photo as (or stop using it as) the hero background of the site
+  const toggleHero = async () => {
+    const next = !isHero;
+    setHeroBusy(true);
+    try {
+      await api('set_hero_image', 'POST', { project_id: projectId, filename: image.filename, hero: next ? '1' : '0' });
+      setIsHero(next);
+      if (onHeroChange) onHeroChange(image, next);
+    } catch (e) {
+      showToast(e.message, 'error');
+    } finally {
+      setHeroBusy(false);
+    }
+  };
+
+  const toolBtn = (label, onClick, title) => h('button', {
+    type: 'button', onClick, title, disabled: saving || !source,
+    className: 'btn-ghost px-4 py-2 rounded-xl text-sm disabled:opacity-50'
+  }, label);
+
+  return h('div', { className: 'modal d-block', tabIndex: -1, role: 'dialog', 'aria-modal': true, onClick: () => { if (!saving) onClose(); } },
+    h('div', { className: 'modal-dialog', style: { maxWidth: '760px', margin: '40px auto', padding: '12px', height: 'auto', display: 'flex', justifyContent: 'center' }, onClick: e => e.stopPropagation() },
+      h('div', { className: 'modal-content', style: { width: '100%' } },
+        h('div', { className: 'modal-header' },
+          h('h5', { className: 'modal-title' }, '\u{1F5BC}️ Edit photo — ', h('span', { style: { color: 'var(--accent-2)' } }, prettyImageName(image.filename))),
+          h('button', { type: 'button', className: 'btn-close', 'aria-label': 'Close', onClick: onClose, disabled: saving }, '×')
+        ),
+        h('div', { className: 'modal-body', style: { padding: '16px', flex: 'none' } },
+          h('div', { className: 'photo-editor-stage' },
+            error ? h('p', { className: 'text-sm', style: { color: 'var(--danger)' } }, error)
+              : previewUrl ? h('img', { src: previewUrl, alt: 'Preview' })
+              : h('div', { className: 'spinner' })
+          ),
+          h('div', { className: 'photo-editor-tools' },
+            h('div', { className: 'flex gap-2 flex-wrap' },
+              toolBtn('↺ Rotate left', () => setRotation(r => (r + 270) % 360), 'Rotate 90° counter-clockwise'),
+              toolBtn('↻ Rotate right', () => setRotation(r => (r + 90) % 360), 'Rotate 90° clockwise')
+            ),
+            h('div', { className: 'flex gap-2 flex-wrap' },
+              PHOTO_EFFECTS.map(fx => h('button', {
+                key: fx.id, type: 'button', disabled: saving || !source,
+                onClick: () => setEffect(fx.id),
+                className: 'photo-effect-btn' + (effect === fx.id ? ' active' : '')
+              }, fx.label))
+            )
+          ),
+          h('div', { className: 'photo-hero-row' },
+            h('button', {
+              type: 'button', onClick: toggleHero, disabled: saving || heroBusy,
+              className: 'photo-hero-btn' + (isHero ? ' active' : ''),
+              title: isHero ? 'This photo is the hero background. Click to stop using it as hero.' : 'Use this photo as the background image of the hero section'
+            }, isHero ? '\u2605 Hero background' : '\u2606 Use as hero'),
+            h('span', { className: 'text-xs', style: { color: 'var(--text-mute)' } },
+              isHero ? 'The AI uses this photo as hero background in every generation.' : 'Make this photo the background of the hero section.')
+          )
+        ),
+        h('div', { className: 'modal-footer' },
+          h('span', { className: 'text-xs mr-auto', style: { color: 'var(--text-mute)' } }, 'The original is kept, so you can always go back.'),
+          image.has_original && h('button', { type: 'button', onClick: handleRestore, disabled: saving, className: 'btn-ghost px-4 py-2.5 rounded-xl text-sm disabled:opacity-50' }, '↩ Original'),
+          h('button', { type: 'button', onClick: onClose, disabled: saving, className: 'btn-ghost px-5 py-2.5 rounded-xl text-sm disabled:opacity-50' }, 'Cancel'),
+          h('button', {
+            type: 'button', onClick: handleSave, disabled: saving || !source || unchanged,
+            className: 'gradient-btn px-6 py-2.5 text-white text-sm font-semibold rounded-xl disabled:opacity-50'
+          }, saving ? 'Saving...' : 'Save')
+        )
+      )
+    )
+  );
+}
+
 // ====================== PROJECT WORKSPACE ======================
 function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   const [project, setProject] = useState(null);
@@ -1033,12 +1588,16 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   const [notifyEmail, setNotifyEmail] = useState(false);
   const [loading, setLoading] = useState(true);
   const [uploading, setUploading] = useState(false);
+  const [analyzing, setAnalyzing] = useState(false);
   const [previewKey, setPreviewKey] = useState(0);
   const [showSuggestions, setShowSuggestions] = useState(false);
   const [showMobileMenu, setShowMobileMenu] = useState(false);
+  const [showShare, setShowShare] = useState(false);
+  const [editingImage, setEditingImage] = useState(null);
   const chatEndRef = useRef(null);
   const cancelledRef = useRef(false);
   const promptRef = useRef(null);
+  const analysisWarnedRef = useRef(false);
 
   const siteUrl = project && project.folder ? `/sites/${project.folder}/index.html` : '';
 
@@ -1080,11 +1639,8 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   useEffect(() => { loadProject(); loadImages(); loadBackups(); loadChatHistory(); }, [loadProject, loadImages, loadBackups, loadChatHistory]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, generating]);
 
-  // Keep session alive while in workspace
-  useEffect(() => {
-    const iv = setInterval(() => api('keepalive').catch(()=>{}), 5*60*1000);
-    return () => clearInterval(iv);
-  }, []);
+  // NOTE: the keep-session-alive pings live in the App component, so they
+  // also work while a long generation is running.
 
   const refreshAll = () => {
     loadImages();
@@ -1214,6 +1770,9 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
     setGenerating(true);
     try {
+      // The AI looks at the photos that are not analysed yet (automatic)
+      await ensurePhotosAnalyzed();
+
       const data = await api('generate_website', 'POST', { project_id: parseInt(projectId), prompt: userMsg, notify: notifyEmail });
 
       if (data.job_id) {
@@ -1249,6 +1808,61 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     }
   };
 
+  // The AI looks at the photos that were not analysed yet. This happens
+  // automatically: right before a website is built.
+  // entries: [{ filename, dataUrl }]
+  const runImageAnalysis = async (entries) => {
+    const batchSize = 4;
+    const found = [];
+    let error = '';
+    let analyzed = false;
+    for (let i = 0; i < entries.length; i += batchSize) {
+      const batch = entries.slice(i, i + batchSize).map(e => ({ filename: e.filename, data_url: e.dataUrl }));
+      try {
+        const res = await api('analyze_images', 'POST', { project_id: parseInt(projectId), images: batch });
+        const list = res && res.results ? (Array.isArray(res.results) ? res.results : Object.values(res.results)) : [];
+        list.forEach(r => { if (r && r.filename) found.push(r); });
+        if (res && res.analyzed) analyzed = true;
+        if (res && res.error && !error) error = res.error;
+      } catch (e) { if (!error) error = e.message; }
+    }
+    return { found, analyzed, error };
+  };
+
+  const describeAnalysis = (list) => list.map(r =>
+    '- ' + prettyImageName(r.filename) + ': ' + (r.description || r.alt || '') + (r.alt ? '  (alt: "' + r.alt + '")' : '')
+  ).join('\n');
+
+  // Every photo that has no visual analysis yet is analysed automatically
+  // before the website is built. Nothing to click.
+  const ensurePhotosAnalyzed = async () => {
+    const missing = images.filter(img => !img.analyzed);
+    if (missing.length === 0) return;
+    setAnalyzing(true);
+    try {
+      const entries = [];
+      for (const img of missing) {
+        try { entries.push({ filename: img.filename, dataUrl: await fetchImageAsDataUrl(img.url) }); }
+        catch (e) { /* skip unreadable image */ }
+      }
+      if (entries.length === 0) return;
+      const res = await runImageAnalysis(entries);
+      const real = res.found.filter(r => r.description);
+      if (real.length > 0) {
+        setMessages(prev => [...prev, { role: 'assistant', content: '\u{1F441}\uFE0F The AI looked at your photo(s):\n' + describeAnalysis(real) }]);
+        loadImages();
+      }
+      if (res.error && !res.analyzed) {
+        // Only mention it once per session, the server remembers the result
+        if (!analysisWarnedRef.current) {
+          analysisWarnedRef.current = true;
+          showToast('Photo analysis not available: ' + res.error, 'error');
+        }
+      }
+    } catch (err) { /* the website can still be built without the analysis */ }
+    finally { setAnalyzing(false); }
+  };
+
   const handleUpload = async (e) => {
     const fl = Array.from(e.target.files || []);
     if (fl.length === 0) return;
@@ -1256,15 +1870,38 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     const invalid = fl.filter(f => !allowed.includes(f.type));
     if (invalid.length > 0) { showToast('Invalid format: ' + invalid.map(f => f.name).join(', '), 'error'); return; }
     setUploading(true);
+    let urls = [];
     try {
       const data = await uploadImageRaw(fl, parseInt(projectId));
-      const urls = data.urls ? Object.values(data.urls) : [data.url];
+      urls = data.urls ? Object.values(data.urls) : [data.url];
       setMessages(prev => [...prev, { role: 'assistant', content: '\u{1F4F7} ' + urls.length + ' image(s) uploaded:\n' + urls.join('\n') }]);
       showToast(urls.length + ' image(s) uploaded!');
       loadImages();
     } catch (err) { showToast(err.message, 'error'); }
     finally { setUploading(false); }
     e.target.value = '';
+
+    // The AI inspects every photo (description + short alt text) right away,
+    // so the photos end up in the right place when the site is built.
+    try {
+      const entries = [];
+      for (let i = 0; i < fl.length && i < urls.length; i++) {
+        const filename = String(urls[i]).split('/').pop();
+        const dataUrl = await readImageAsDataUrl(fl[i]);
+        entries.push({ filename, dataUrl });
+      }
+      if (entries.length === 0) return;
+      const res = await runImageAnalysis(entries);
+      const real = res.found.filter(r => r.description);
+      if (real.length > 0) {
+        setMessages(prev => [...prev, { role: 'assistant', content: '\u{1F441}\uFE0F The AI looked at your photo(s):\n' + describeAnalysis(real) }]);
+        loadImages();
+      }
+      if (res.error && !res.analyzed && !analysisWarnedRef.current) {
+        analysisWarnedRef.current = true;
+        showToast('Photo analysis not available: ' + res.error, 'error');
+      }
+    } catch (err) { /* the website can still be built without the analysis */ }
   };
 
   if (loading) {
@@ -1283,7 +1920,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   }
 
   return h('div', { className: 'flex flex-col', style: { height: '100vh' } },
-    // Header — desktop shows all actions inline, mobile collapses into hamburger
+    // Header â€” desktop shows all actions inline, mobile collapses into hamburger
     h('header', { className: 'gradient-header project-header px-5 py-2.5', style: { position: 'relative' } },
       h('div', { className: 'flex items-center justify-between gap-2' },
         h('div', { className: 'flex items-center gap-3 min-w-0' },
@@ -1295,7 +1932,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
           )
         ),
         h('div', { className: 'flex items-center gap-2 flex-shrink-0', style: { position: 'relative' } },
-          // Desktop actions — hidden on mobile via CSS
+          // Desktop actions â€” hidden on mobile via CSS
           h('div', { className: 'desktop-actions flex items-center gap-2' },
             h('button', {
               onClick: handleReset,
@@ -1306,6 +1943,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
             }, '\u21BA Reset'),
             h('button', { onClick: () => setShowHistory(!showHistory), className: 'btn-ghost px-3 py-2 rounded-lg text-sm' }, '\u23F1\uFE0F History' + (backups.length ? ' (' + backups.length + ')' : '')),
             h('a', { href: siteUrl, target: '_blank', className: 'btn-ghost px-3 py-2 rounded-lg text-sm no-underline', style: { textDecoration: 'none' } }, '\u{1F517} Open site'),
+            h('button', { onClick: () => setShowShare(true), className: 'btn-ghost px-3 py-2 rounded-lg text-sm', title: 'Share link or QR code' }, '\u{1F4E4} Share'),
             h('a', { href: `api.asp?action=download_project&project_id=${projectId}`, className: 'btn-ghost px-3 py-2 rounded-lg text-sm no-underline', style: { textDecoration: 'none' }, title: 'Download the site as autonome.zip' }, '\u2B07 Download'),
             h('label', { className: 'gradient-btn-secondary px-4 py-2 text-white text-sm font-semibold rounded-lg cursor-pointer flex items-center gap-2' },
               uploading ? h('div', { className: 'spinner spinner-sm' }) : h('span', null, '\u{1F4F7}'),
@@ -1326,11 +1964,12 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
               'aria-label': 'Menu'
             }, showMobileMenu ? '\u2715' : '\u2630')
           ),
-          // Mobile dropdown — same actions as desktop but stacked
+          // Mobile dropdown â€” same actions as desktop but stacked
           showMobileMenu && h('div', { className: 'mobile-dropdown' },
             h('button', { className: 'mobile-dropdown-item mobile-dropdown-item--danger', onClick: () => { setShowMobileMenu(false); handleReset(); } }, h('span', null, '\u21BA'), ' Reset project'),
             h('button', { className: 'mobile-dropdown-item', onClick: () => { setShowMobileMenu(false); setShowHistory(!showHistory); } }, h('span', null, '\u23F1\uFE0F'), ' History' + (backups.length ? ' (' + backups.length + ')' : '')),
             h('a', { href: siteUrl, target: '_blank', className: 'mobile-dropdown-item', style: { textDecoration: 'none' }, onClick: () => setShowMobileMenu(false) }, h('span', null, '\u{1F517}'), ' Open site'),
+            h('button', { className: 'mobile-dropdown-item', onClick: () => { setShowMobileMenu(false); setShowShare(true); } }, h('span', null, '\u{1F4E4}'), ' Share / QR code'),
             h('a', { href: `api.asp?action=download_project&project_id=${projectId}`, className: 'mobile-dropdown-item', style: { textDecoration: 'none' }, onClick: () => setShowMobileMenu(false) }, h('span', null, '\u2B07'), ' Download zip'),
             h('label', { className: 'mobile-dropdown-item mobile-dropdown-item--primary', style: { cursor: 'pointer' } },
               h('span', null, '\u{1F4F7}'), ' Upload images',
@@ -1379,11 +2018,15 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
         images.length > 0 && h('div', { className: 'px-5 pt-3 pb-1' },
           h('div', { className: 'flex items-center gap-2 mb-2' },
             h('span', { className: 'section-label' }, 'Images'),
-            h('span', { className: 'text-xs', style: { color: 'var(--text-mute)' } }, images.length)
+            h('span', { className: 'text-xs', style: { color: 'var(--text-mute)' } }, images.length),
+            analyzing && h('span', { className: 'text-xs', style: { color: 'var(--accent-2)' } }, '\u{1F441}\uFE0F analysing...')
           ),
           h('div', { className: 'flex gap-3 overflow-x-auto pb-2' },
-            images.map(img => h('div', { key: img.filename, className: 'img-thumb' },
-              h('img', { src: img.url, alt: img.filename, title: img.filename }),
+            images.map(img => h('div', { key: img.filename, className: 'img-thumb', title: (img.alt ? 'alt: ' + img.alt : '') + (img.description ? '\n' + img.description : '') },
+              h('img', { src: withVersion(img.url, img.v), alt: img.alt || prettyImageName(img.filename), title: prettyImageName(img.filename) + ' \u2014 click to rotate or add an effect', onClick: () => setEditingImage(img), className: 'cursor-pointer' }),
+              img.has_original && h('span', { className: 'img-edited', title: 'Edited' }, '\u270E'),
+              img.is_hero && h('span', { className: 'img-hero', title: 'Hero background' }, '\u2605'),
+              h('button', { className: 'img-edit', onClick: () => setEditingImage(img), title: 'Rotate / effect' }, '\u270E'),
               h('button', { className: 'img-del', onClick: () => handleDeleteImage(img.filename), title: 'Delete' }, '\u00D7')
             ))
           )
@@ -1504,6 +2147,26 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
         )
       )
     ),
+
+    // Share modal (link + QR code)
+    editingImage && h(PhotoEditorModal, {
+      image: editingImage,
+      projectId: parseInt(projectId),
+      showToast,
+      onClose: () => setEditingImage(null),
+      onSaved: () => { setEditingImage(null); loadImages(); },
+      onHeroChange: (img, isHero) => {
+        loadImages();
+        if (isHero) {
+          // Prefill the prompt so the hero can be applied to the current site right away
+          setPrompt(prev => (prev || '').trim() ? prev : 'Use img/' + img.filename + ' as the background image of the hero section.');
+          showToast('Hero image set. Send the prompt to apply it to the site.');
+        } else {
+          showToast('Hero image removed');
+        }
+      }
+    }),
+    showShare && project.folder && h(ShareModal, { project, showToast, onClose: () => setShowShare(false) }),
 
     // Full-width backup preview modal
     previewBackup && h(BackupPreviewModal, {

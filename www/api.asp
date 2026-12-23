@@ -4,6 +4,10 @@
 Response.ContentType = "application/json"
 Response.Charset = "utf-8"
 
+' Session lifetime in minutes. Generations can run for a long time, so the
+' session must survive a long idle period between two keep-alive pings.
+Const SESSION_TIMEOUT_MINUTES = 240
+
 ' =================== UTILITY FUNCTIONS ===================
 
 Function SqlEscape(val)
@@ -250,14 +254,14 @@ Function SendMail(toAddr, subject, bodyText)
     smtpPass = GetConfigValue("smtp_password")
     fromAddr = GetConfigValue("smtp_from")
     useSsl = GetConfigValue("smtp_ssl")
-    
+
     If Len(host) = 0 Then
         SendMail = "SMTP server is not configured (admin panel > Email settings)"
         Exit Function
     End If
     If Len(port) = 0 Then port = "25"
     If Len(fromAddr) = 0 Then fromAddr = smtpUser
-    
+
     On Error Resume Next
     Set msg = Server.CreateObject("CDO.Message")
     msg.Configuration.Fields.Item("http://schemas.microsoft.com/cdo/configuration/sendusing") = 2
@@ -273,13 +277,13 @@ Function SendMail(toAddr, subject, bodyText)
         msg.Configuration.Fields.Item("http://schemas.microsoft.com/cdo/configuration/smtpusessl") = True
     End If
     msg.Configuration.Fields.Update
-    
+
     msg.From = fromAddr
     msg.To = toAddr
     msg.Subject = subject
     msg.TextBody = bodyText
     msg.Send
-    
+
     If Err.Number <> 0 Then
         SendMail = "Email send failed: " & Err.Description
         Err.Clear
@@ -346,19 +350,24 @@ End Function
 ' Returns True when the default admin was created.
 Function InitSchema(conn)
     conn.Execute "CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY AUTOINCREMENT, username TEXT NOT NULL UNIQUE, email TEXT NOT NULL DEFAULT '', password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL DEFAULT (datetime('now')))"
-    
+
     conn.Execute "CREATE TABLE IF NOT EXISTS projects (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, project_name TEXT NOT NULL, folder TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), FOREIGN KEY (user_id) REFERENCES users(id), UNIQUE(user_id, project_name))"
-    
+
     conn.Execute "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT DEFAULT '')"
-    
+
     conn.Execute "CREATE TABLE IF NOT EXISTS prompts (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, prompt TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
-    
+
     EnsureJobsTable conn
-    
+
     conn.Execute "CREATE TABLE IF NOT EXISTS password_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, token TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
-    
+
     conn.Execute "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT (datetime('now')), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)"
-    
+
+    ' What the AI saw in the uploaded photos (visual analysis + alt text)
+    conn.Execute "CREATE TABLE IF NOT EXISTS image_analysis (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, filename TEXT NOT NULL, alt_text TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(project_id, filename))"
+    ' Remembers per project whether the model can look at images
+    conn.Execute "CREATE TABLE IF NOT EXISTS vision_state (project_id INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (project_id, model))"
+
     ' Migrations for databases created by older versions (errors are ignored when the column already exists)
     On Error Resume Next
     conn.Execute "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''"
@@ -366,6 +375,8 @@ Function InitSchema(conn)
     conn.Execute "ALTER TABLE projects ADD COLUMN folder TEXT NOT NULL DEFAULT ''"
     Err.Clear
     conn.Execute "ALTER TABLE projects ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
+    Err.Clear
+    conn.Execute "ALTER TABLE projects ADD COLUMN hero_image TEXT NOT NULL DEFAULT ''"
     Err.Clear
     conn.Execute "ALTER TABLE jobs ADD COLUMN folder TEXT NOT NULL DEFAULT ''"
     Err.Clear
@@ -384,9 +395,9 @@ Function InitSchema(conn)
     conn.Execute "ALTER TABLE chat_messages ADD COLUMN duration_seconds INTEGER NOT NULL DEFAULT 0"
     Err.Clear
     On Error Goto 0
-    
+
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('internal_url', 'http://127.0.0.1:8080')"
-    
+
     ' Seed default config
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('llm_endpoint', '')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('llm_model', '')"
@@ -395,7 +406,10 @@ Function InitSchema(conn)
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_wikipedia', '0')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('llm_parameters', '')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_sections', '1')"
-    
+    ' Vision model: used to look at the uploaded photos (empty = use llm_model)
+    conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('vision_model', '')"
+    conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_image_analysis', '1')"
+
     ' Email / SMTP settings (manageable from the admin panel)
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('public_url', 'http://localhost:8080')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('smtp_host', '')"
@@ -404,13 +418,13 @@ Function InitSchema(conn)
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('smtp_password', '')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('smtp_from', '')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('smtp_ssl', '1')"
-    
+
     ' Editable email templates
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('reset_email_subject', 'Reset your Autonome password')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('reset_email_body', 'Hello {username},' || char(10) || char(10) || 'Someone (hopefully you) requested a password reset for your Autonome account.' || char(10) || 'Click the link below to set a new password:' || char(10) || char(10) || '{link}' || char(10) || char(10) || 'This link is valid for 1 hour. If you did not request this, you can safely ignore this email.')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('notify_email_subject', 'Your website generation has finished')"
     conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('notify_email_body', 'Hello {username},' || char(10) || char(10) || 'The AI generation for your project ""{project}"" has finished with status: {status}.' || char(10) || char(10) || 'Open your project: {link}')"
-    
+
     ' Check if admin exists
     Dim rs
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM users WHERE role='admin'")
@@ -422,7 +436,7 @@ Function InitSchema(conn)
         End If
     End If
     rs.Close
-    
+
     If Not adminExists Then
         Dim defaultHash
         defaultHash = ASPPY.Crypto.Hash("admin123", 10)
@@ -438,7 +452,7 @@ Function HandleSetup()
     Set conn = OpenDB()
     adminCreated = InitSchema(conn)
     conn.Close
-    
+
     If adminCreated Then
         Response.Write JsonOk("Database initialized. Default admin: admin / admin123")
     Else
@@ -452,6 +466,9 @@ Sub EnsureMigrations(conn)
     On Error Resume Next
     conn.Execute "ALTER TABLE projects ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
     Err.Clear
+    ' The photo the user picked as the hero background (base name, lower case)
+    conn.Execute "ALTER TABLE projects ADD COLUMN hero_image TEXT NOT NULL DEFAULT ''"
+    Err.Clear
     conn.Execute "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)"
     Err.Clear
     conn.Execute "ALTER TABLE chat_messages ADD COLUMN reasoning TEXT NOT NULL DEFAULT ''"
@@ -461,6 +478,15 @@ Sub EnsureMigrations(conn)
     conn.Execute "ALTER TABLE chat_messages ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0"
     Err.Clear
     conn.Execute "ALTER TABLE chat_messages ADD COLUMN duration_seconds INTEGER NOT NULL DEFAULT 0"
+    Err.Clear
+    conn.Execute "CREATE TABLE IF NOT EXISTS image_analysis (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, filename TEXT NOT NULL, alt_text TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(project_id, filename))"
+    Err.Clear
+    conn.Execute "CREATE TABLE IF NOT EXISTS vision_state (project_id INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (project_id, model))"
+    Err.Clear
+    ' Config keys that were added after the database was created
+    conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('vision_model', '')"
+    Err.Clear
+    conn.Execute "INSERT OR IGNORE INTO config (key, value) VALUES ('enable_image_analysis', '1')"
     Err.Clear
     On Error Goto 0
 End Sub
@@ -497,42 +523,45 @@ Function HandleLogin()
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     username = body("username")
     password = body("password")
-    
+
     If Len(username) = 0 Or Len(password) = 0 Then
         Response.Write JsonError("Username and password required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     sql = "SELECT id, username, email, password_hash, role FROM users WHERE username=" & SqlEscape(username)
     Set rs = conn.Execute(sql)
-    
+
     If rs.EOF Then
         rs.Close
         conn.Close
         Response.Write JsonError("Invalid credentials", 401)
         Exit Function
     End If
-    
+
     storedHash = rs("password_hash").Value
     valid = ASPPY.Crypto.Verify(password, storedHash)
-    
+
     If valid Then
         Session("user_id") = CLng(rs("id").Value)
         Session("username") = rs("username").Value
         Session("role") = rs("role").Value
         Session("email") = rs("email").Value
-        
+        ' Long sessions: a generation can run for hours, the user must not
+        ' be logged out while it is running.
+        Session.Timeout = SESSION_TIMEOUT_MINUTES
+
         Dim userData
         Set userData = Server.CreateObject("Scripting.Dictionary")
         userData.Add "id", CLng(rs("id").Value)
         userData.Add "username", rs("username").Value
         userData.Add "email", rs("email").Value
         userData.Add "role", rs("role").Value
-        
+
         rs.Close
         conn.Close
         Response.Write JsonOk(userData)
@@ -550,6 +579,8 @@ End Function
 
 Function HandleSession()
     If IsLoggedIn() Then
+        ' Touching the session also extends its timeout
+        Session.Timeout = SESSION_TIMEOUT_MINUTES
         Dim sessData
         Set sessData = Server.CreateObject("Scripting.Dictionary")
         sessData.Add "user_id", Session("user_id")
@@ -569,37 +600,37 @@ Function HandleRegister()
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     username = body("username")
     password = body("password")
     email = ""
     If body.Exists("email") Then email = Trim(CStr(body("email")))
-    
+
     If Len(username) = 0 Or Len(password) = 0 Then
         Response.Write JsonError("Username and password required", 400)
         Exit Function
     End If
-    
+
     If Len(email) = 0 Then
         Response.Write JsonError("Email address required", 400)
         Exit Function
     End If
-    
+
     If Not IsValidEmail(email) Then
         Response.Write JsonError("Invalid email address", 400)
         Exit Function
     End If
-    
+
     If Len(password) < 6 Then
         Response.Write JsonError("Password must be at least 6 characters", 400)
         Exit Function
     End If
-    
+
     If Not IsValidAsciiName(username) Then
         Response.Write JsonError("Username must be ASCII characters only", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM users WHERE username=" & SqlEscape(username))
     If Not rs.EOF Then
@@ -611,7 +642,7 @@ Function HandleRegister()
         End If
     End If
     rs.Close
-    
+
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM users WHERE email=" & SqlEscape(email))
     If Not rs.EOF Then
         If CLng(rs("cnt").Value) > 0 Then
@@ -622,24 +653,24 @@ Function HandleRegister()
         End If
     End If
     rs.Close
-    
+
     hash = ASPPY.Crypto.Hash(password, 10)
     conn.Execute "INSERT INTO users (username, email, password_hash, role) VALUES (" & SqlEscape(username) & ", " & SqlEscape(email) & ", " & SqlEscape(hash) & ", 'user')"
-    
+
     Set rs = conn.Execute("SELECT id, username, email, role FROM users WHERE username=" & SqlEscape(username))
     If Not rs.EOF Then
         Session("user_id") = CLng(rs("id").Value)
         Session("username") = rs("username").Value
         Session("role") = rs("role").Value
         Session("email") = rs("email").Value
-        
+
         Dim userData
         Set userData = Server.CreateObject("Scripting.Dictionary")
         userData.Add "id", CLng(rs("id").Value)
         userData.Add "username", rs("username").Value
         userData.Add "email", rs("email").Value
         userData.Add "role", rs("role").Value
-        
+
         rs.Close
         conn.Close
         Response.Write JsonOk(userData)
@@ -652,27 +683,27 @@ End Function
 
 Function HandleChangePassword()
     RequireAuth()
-    
+
     Dim body, currentPassword, newPassword, conn, rs, storedHash, valid
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     currentPassword = body("current_password")
     newPassword = body("new_password")
-    
+
     If Len(currentPassword) = 0 Or Len(newPassword) = 0 Then
         Response.Write JsonError("Current and new password required", 400)
         Exit Function
     End If
-    
+
     If Len(newPassword) < 6 Then
         Response.Write JsonError("New password must be at least 6 characters", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT password_hash FROM users WHERE id=" & Session("user_id"))
     If rs.EOF Then
@@ -681,51 +712,51 @@ Function HandleChangePassword()
         Response.Write JsonError("User not found", 404)
         Exit Function
     End If
-    
+
     storedHash = rs("password_hash").Value
     valid = ASPPY.Crypto.Verify(currentPassword, storedHash)
-    
+
     If Not valid Then
         rs.Close
         conn.Close
         Response.Write JsonError("Current password is incorrect", 401)
         Exit Function
     End If
-    
+
     rs.Close
     Dim newHash
     newHash = ASPPY.Crypto.Hash(newPassword, 10)
     conn.Execute "UPDATE users SET password_hash=" & SqlEscape(newHash) & " WHERE id=" & Session("user_id")
     conn.Close
-    
+
     Response.Write JsonOk("Password changed successfully")
 End Function
 
 ' Change the email address of the logged-in user (requires the current password)
 Function HandleUpdateEmail()
     RequireAuth()
-    
+
     Dim body, password, newEmail, conn, rs, storedHash, valid
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     password = body("password")
     newEmail = ""
     If body.Exists("email") Then newEmail = Trim(CStr(body("email")))
-    
+
     If Len(password) = 0 Or Len(newEmail) = 0 Then
         Response.Write JsonError("Password and new email required", 400)
         Exit Function
     End If
-    
+
     If Not IsValidEmail(newEmail) Then
         Response.Write JsonError("Invalid email address", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT password_hash FROM users WHERE id=" & Session("user_id"))
     If rs.EOF Then
@@ -736,14 +767,14 @@ Function HandleUpdateEmail()
     End If
     storedHash = rs("password_hash").Value
     rs.Close
-    
+
     valid = ASPPY.Crypto.Verify(password, storedHash)
     If Not valid Then
         conn.Close
         Response.Write JsonError("Password is incorrect", 401)
         Exit Function
     End If
-    
+
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM users WHERE email=" & SqlEscape(newEmail) & " AND id<>" & Session("user_id"))
     If Not rs.EOF Then
         If CLng(rs("cnt").Value) > 0 Then
@@ -754,12 +785,12 @@ Function HandleUpdateEmail()
         End If
     End If
     rs.Close
-    
+
     conn.Execute "UPDATE users SET email=" & SqlEscape(newEmail) & " WHERE id=" & Session("user_id")
     conn.Close
-    
+
     Session("email") = newEmail
-    
+
     Dim result
     Set result = Server.CreateObject("Scripting.Dictionary")
     result.Add "message", "Email address updated"
@@ -776,14 +807,14 @@ Function HandleForgotPassword()
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     email = ""
     If body.Exists("email") Then email = Trim(CStr(body("email")))
     If Len(email) = 0 Then
         Response.Write JsonError("Email address required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT id, username FROM users WHERE email=" & SqlEscape(email))
     If rs.EOF Then
@@ -793,33 +824,33 @@ Function HandleForgotPassword()
         Response.Write JsonOk("If that email address is registered, a reset link has been sent.")
         Exit Function
     End If
-    
+
     userId = CLng(rs("id").Value)
     username = rs("username").Value
     rs.Close
-    
+
     token = RandomToken()
     conn.Execute "INSERT INTO password_resets (user_id, token, expires_at) VALUES (" & userId & ", " & SqlEscape(token) & ", datetime('now', '+1 hour'))"
     conn.Close
-    
+
     publicUrl = GetConfigValue("public_url")
     If Len(publicUrl) = 0 Then publicUrl = "http://localhost:8080"
     If Right(publicUrl, 1) = "/" Then publicUrl = Left(publicUrl, Len(publicUrl) - 1)
     link = publicUrl & "/#/reset/" & token
-    
+
     subject = GetConfigValue("reset_email_subject")
     If Len(subject) = 0 Then subject = "Reset your Autonome password"
     bodyTpl = GetConfigValue("reset_email_body")
     If Len(bodyTpl) = 0 Then bodyTpl = "Hello {username}," & vbLf & vbLf & "Click the link below to set a new password:" & vbLf & "{link}" & vbLf & vbLf & "This link is valid for 1 hour."
     bodyTpl = Replace(bodyTpl, "{username}", username)
     bodyTpl = Replace(bodyTpl, "{link}", link)
-    
+
     sendErr = SendMail(email, subject, bodyTpl)
     If Len(sendErr) > 0 Then
         Response.Write JsonError(sendErr, 500)
         Exit Function
     End If
-    
+
     Response.Write JsonOk("If that email address is registered, a reset link has been sent.")
 End Function
 
@@ -831,20 +862,20 @@ Function HandleResetPassword()
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     token = body("token")
     newPassword = body("password")
-    
+
     If Len(token) = 0 Or Len(newPassword) = 0 Then
         Response.Write JsonError("Token and new password required", 400)
         Exit Function
     End If
-    
+
     If Len(newPassword) < 6 Then
         Response.Write JsonError("Password must be at least 6 characters", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT id, user_id FROM password_resets WHERE token=" & SqlEscape(token) & " AND used=0 AND expires_at > datetime('now')")
     If rs.EOF Then
@@ -853,17 +884,17 @@ Function HandleResetPassword()
         Response.Write JsonError("Invalid or expired reset link. Please request a new one.", 400)
         Exit Function
     End If
-    
+
     Dim resetId
     resetId = CLng(rs("id").Value)
     userId = CLng(rs("user_id").Value)
     rs.Close
-    
+
     newHash = ASPPY.Crypto.Hash(newPassword, 10)
     conn.Execute "UPDATE users SET password_hash=" & SqlEscape(newHash) & " WHERE id=" & userId
     conn.Execute "UPDATE password_resets SET used=1 WHERE id=" & resetId
     conn.Close
-    
+
     Response.Write JsonOk("Password has been reset. You can now sign in with your new password.")
 End Function
 
@@ -871,11 +902,11 @@ End Function
 
 Function HandleGetConfig()
     RequireAdmin()
-    
+
     Dim conn, rs, cfg
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT key, value FROM config ORDER BY key")
-    
+
     Set cfg = Server.CreateObject("Scripting.Dictionary")
     Do While Not rs.EOF
         cfg.Add rs("key").Value, rs("value").Value
@@ -883,26 +914,27 @@ Function HandleGetConfig()
     Loop
     rs.Close
     conn.Close
-    
+
     Response.Write JsonOk(cfg)
 End Function
 
 Function HandleSaveConfig()
     RequireAdmin()
-    
+
     Dim body, conn, key, val
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
-    
+
     Dim configKeys, i
     configKeys = Array("llm_endpoint", "llm_model", "llm_api_key", "system_prompt", "enable_wikipedia", "llm_parameters", "enable_sections", "internal_url", _
                        "public_url", "smtp_host", "smtp_port", "smtp_user", "smtp_password", "smtp_from", "smtp_ssl", _
-                       "reset_email_subject", "reset_email_body", "notify_email_subject", "notify_email_body")
+                       "reset_email_subject", "reset_email_body", "notify_email_subject", "notify_email_body", _
+                       "vision_model", "enable_image_analysis")
     For i = 0 To UBound(configKeys)
         key = configKeys(i)
         If body.Exists(key) Then
@@ -910,7 +942,7 @@ Function HandleSaveConfig()
             conn.Execute "INSERT OR REPLACE INTO config (key, value) VALUES ('" & key & "', " & SqlEscape(body(key)) & ")"
         End If
     Next
-    
+
     conn.Close
     Response.Write JsonOk("Configuration saved")
 End Function
@@ -920,7 +952,7 @@ End Function
 ' request body take precedence so unsaved form values can be probed.
 Function HandleListModels()
     RequireAdmin()
-    
+
     Dim body, endpoint, apiKey
     Set body = ParseJsonBody()
     endpoint = ""
@@ -931,7 +963,7 @@ Function HandleListModels()
     End If
     If Len(endpoint) = 0 Then endpoint = GetConfigValue("llm_endpoint")
     If Len(apiKey) = 0 Then apiKey = GetConfigValue("llm_api_key")
-    
+
     If Len(endpoint) = 0 Then
         Response.Write JsonError("Set the LLM endpoint URL first", 400)
         Exit Function
@@ -967,7 +999,7 @@ Function HandleListModels()
         Response.Write JsonOk(anthModels)
         Exit Function
     End If
-    
+
     On Error Resume Next
     Dim xmlhttp
     Set xmlhttp = Server.CreateObject("MSXML2.ServerXMLHTTP")
@@ -977,7 +1009,7 @@ Function HandleListModels()
     End If
     xmlhttp.setTimeouts 10000, 10000, 10000, 10000
     xmlhttp.Send
-    
+
     If Err.Number <> 0 Then
         Dim reachErr
         reachErr = Err.Description
@@ -991,7 +1023,7 @@ Function HandleListModels()
         Response.Write JsonError("LLM endpoint returned HTTP " & xmlhttp.Status, 502)
         Exit Function
     End If
-    
+
     Dim parsed, models, idx, entry
     Set models = Server.CreateObject("Scripting.Dictionary")
     idx = 0
@@ -1009,7 +1041,7 @@ Function HandleListModels()
         End If
     End If
     On Error Goto 0
-    
+
     Response.Write JsonOk(models)
 End Function
 
@@ -1017,7 +1049,7 @@ End Function
 
 Function HandleGetProjects()
     RequireAuth()
-    
+
     Dim conn, rs, projects, idx
     Set conn = OpenDB()
     On Error Resume Next
@@ -1027,7 +1059,7 @@ Function HandleGetProjects()
         Set rs = conn.Execute("SELECT id, project_name, folder, created_at, updated_at FROM projects WHERE user_id=" & Session("user_id") & " ORDER BY updated_at DESC")
     End If
     On Error Goto 0
-    
+
     Set projects = Server.CreateObject("Scripting.Dictionary")
     idx = 0
     Do While Not rs.EOF
@@ -1049,27 +1081,27 @@ Function HandleGetProjects()
         On Error Goto 0
         p.Add "created_at", rs("created_at").Value
         p.Add "updated_at", rs("updated_at").Value
-        
+
         projects.Add idx, p
         idx = idx + 1
         rs.MoveNext
     Loop
     rs.Close
     conn.Close
-    
+
     Response.Write JsonOk(projects)
 End Function
 
 Function HandleCreateProject()
     RequireAuth()
-    
+
     Dim body, projectName, folderName, conn, rs, projectDir
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     ' No ASCII restriction anymore: the project name is only a label; the
     ' folder on disk is a random name and never derived from it.
     projectName = Trim("" & body("name"))
@@ -1077,7 +1109,7 @@ Function HandleCreateProject()
         Response.Write JsonError("Project name required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM projects WHERE user_id=" & Session("user_id") & " AND project_name=" & SqlEscape(projectName))
     If Not rs.EOF Then
@@ -1089,17 +1121,17 @@ Function HandleCreateProject()
         End If
     End If
     rs.Close
-    
+
     ' Random folder name: usernames are never exposed in URLs or file paths
     folderName = GenerateProjectFolder(conn)
-    
+
     conn.Execute "INSERT INTO projects (user_id, project_name, folder) VALUES (" & Session("user_id") & ", " & SqlEscape(projectName) & ", " & SqlEscape(folderName) & ")"
-    
+
     Set rs = conn.Execute("SELECT id, project_name, folder, created_at, updated_at FROM projects WHERE user_id=" & Session("user_id") & " AND project_name=" & SqlEscape(projectName))
     If Not rs.EOF Then
         ' Create directory structure
         projectDir = GetProjectDir(folderName)
-        
+
         Dim fso
         Set fso = Server.CreateObject("Scripting.FileSystemObject")
         If Not fso.FolderExists(projectDir) Then
@@ -1108,7 +1140,7 @@ Function HandleCreateProject()
             EnsureDir projectDir & "backups"
             WriteStarterFiles projectDir, projectName
         End If
-        
+
         Dim pData
         Set pData = Server.CreateObject("Scripting.Dictionary")
         pData.Add "id", CLng(rs("id").Value)
@@ -1117,7 +1149,7 @@ Function HandleCreateProject()
         pData.Add "notes", ""
         pData.Add "created_at", rs("created_at").Value
         pData.Add "updated_at", rs("updated_at").Value
-        
+
         rs.Close
         conn.Close
         Response.Write JsonOk(pData)
@@ -1186,8 +1218,8 @@ Sub WriteStarterFiles(projectDir, projectName)
             tpl = tpl & "    <footer class=""py-4 mt-5 border-top bg-white"">" & vbCrLf
             tpl = tpl & "        <div class=""container text-center small text-secondary"">" & vbCrLf
             tpl = tpl & "            <span>&copy; " & Year(Date) & " " & projectName & "</span> &middot; " & vbCrLf
-            tpl = tpl & "            <a href=""#"" class=""text-decoration-none"" data-bs-toggle=""modal"" data-bs-target=""#privacyModal"">Privacy</a> &middot; " & vbCrLf
-            tpl = tpl & "            <a href=""#"" class=""text-decoration-none"" data-bs-toggle=""modal"" data-bs-target=""#cookieModal"">Cookies</a>" & vbCrLf
+            tpl = tpl & "            <button type=""button"" class=""btn btn-link btn-sm p-0 align-baseline text-decoration-none"" data-bs-toggle=""modal"" data-bs-target=""#privacyModal"">Privacy</button> &middot; " & vbCrLf
+            tpl = tpl & "            <button type=""button"" class=""btn btn-link btn-sm p-0 align-baseline text-decoration-none"" data-bs-toggle=""modal"" data-bs-target=""#cookieModal"">Cookies</button>" & vbCrLf
             tpl = tpl & "        </div>" & vbCrLf
             tpl = tpl & "    </footer>" & vbCrLf
             tpl = tpl & "    <!-- Cookie notice - shows once via localStorage (Bootstrap modal) -->" & vbCrLf
@@ -1219,9 +1251,9 @@ Sub WriteStarterFiles(projectDir, projectName)
             tpl = tpl & "          </div>" & vbCrLf
             tpl = tpl & "          <div class=""modal-body small"">" & vbCrLf
             tpl = tpl & "            <p><strong>Data controller:</strong> " & projectName & ".</p>" & vbCrLf
-            tpl = tpl & "            <p><strong>What we collect:</strong> only data you provide (e.g. via forms) and standard server logs (IP, user agent) for security. No data is sold.</p>" & vbCrLf
-            tpl = tpl & "            <p><strong>Purpose & legal basis:</strong> to operate and secure the website (legitimate interest / contract) and to respond to your requests (consent).</p>" & vbCrLf
-            tpl = tpl & "            <p><strong>Retention:</strong> server logs are kept briefly, form data only as needed to handle your request.</p>" & vbCrLf
+            tpl = tpl & "            <p><strong>What we collect:</strong> standard server logs (IP, user agent) for security; this site has no forms and collects no other personal data. No data is sold.</p>" & vbCrLf
+            tpl = tpl & "            <p><strong>Purpose & legal basis:</strong> to operate and secure the website (legitimate interest / contract) and to answer messages you send us by e-mail or phone.</p>" & vbCrLf
+            tpl = tpl & "            <p><strong>Retention:</strong> server logs are kept briefly.</p>" & vbCrLf
             tpl = tpl & "            <p><strong>Your rights:</strong> you may request access, correction or deletion of your data. Contact us via the site.</p>" & vbCrLf
             tpl = tpl & "            <p class=""mb-0 text-secondary"">This is a starter template — adapt this text to your actual processing.</p>" & vbCrLf
             tpl = tpl & "          </div>" & vbCrLf
@@ -1266,16 +1298,16 @@ End Sub
 
 Function HandleDeleteProject()
     RequireAuth()
-    
+
     Dim body, projectId, conn, rs, folderName, projectDir, fso
     Set body = ParseJsonBody()
     If IsNull(body) Then
         'Response.Write JsonError("Invalid JSON body", 400)
         'Exit Function
     End If
-    
+
     projectId = body("id")
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT folder FROM projects WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id"))
     If rs.EOF Then
@@ -1284,10 +1316,10 @@ Function HandleDeleteProject()
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     folderName = rs("folder").Value
     rs.Close
-    
+
     ' Delete children first to avoid FOREIGN KEY constraint failure (chat_messages has FK to projects)
     On Error Resume Next
     conn.Execute "DELETE FROM chat_messages WHERE project_id=" & CLng(projectId)
@@ -1310,7 +1342,7 @@ Function HandleDeleteProject()
     End If
     On Error Goto 0
     conn.Close
-    
+
     If Len(folderName) > 0 Then
         projectDir = GetProjectDir(folderName)
         Set fso = Server.CreateObject("Scripting.FileSystemObject")
@@ -1318,20 +1350,20 @@ Function HandleDeleteProject()
             DeleteFolderRecursive fso, projectDir
         End If
     End If
-    
+
     Response.Write JsonOk("Project deleted")
 End Function
 
 Function HandleRenameProject()
     RequireAuth()
-    
+
     Dim body, projectId, newName, conn, rs
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = body("id")
     If IsNull(projectId) Or Len(projectId) = 0 Then
         If body.Exists("project_id") Then projectId = body("project_id")
@@ -1343,7 +1375,7 @@ Function HandleRenameProject()
         Response.Write JsonError("project_id and new name required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT folder FROM projects WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id"))
     If rs.EOF Then
@@ -1353,7 +1385,7 @@ Function HandleRenameProject()
         Exit Function
     End If
     rs.Close
-    
+
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM projects WHERE user_id=" & Session("user_id") & " AND project_name=" & SqlEscape(newName) & " AND id<>" & CLng(projectId))
     If Not rs.EOF Then
         If CLng(rs("cnt").Value) > 0 Then
@@ -1364,35 +1396,35 @@ Function HandleRenameProject()
         End If
     End If
     rs.Close
-    
+
     conn.Execute "UPDATE projects SET project_name=" & SqlEscape(newName) & ", updated_at=datetime('now') WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id")
     conn.Close
-    
+
     Response.Write JsonOk("Project renamed")
 End Function
 
 Function HandleUpdateNotes()
     RequireAuth()
-    
+
     Dim body, projectId, notesVal, conn, rs
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = body("project_id")
     If Len(projectId) = 0 Then
         If body.Exists("id") Then projectId = body("id")
     End If
     notesVal = ""
     If body.Exists("notes") Then notesVal = CStr(body("notes"))
-    
+
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT id FROM projects WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id"))
     If rs.EOF Then
@@ -1402,7 +1434,7 @@ Function HandleUpdateNotes()
         Exit Function
     End If
     rs.Close
-    
+
     On Error Resume Next
     conn.Execute "UPDATE projects SET notes=" & SqlEscape(notesVal) & ", updated_at=datetime('now') WHERE id=" & CLng(projectId)
     If Err.Number <> 0 Then
@@ -1414,7 +1446,7 @@ Function HandleUpdateNotes()
     End If
     On Error Goto 0
     conn.Close
-    
+
     Dim r
     Set r = Server.CreateObject("Scripting.Dictionary")
     r.Add "message", "Notes saved"
@@ -1424,14 +1456,14 @@ End Function
 
 Function HandleGetNotes()
     RequireAuth()
-    
+
     Dim projectId, conn, rs
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     On Error Resume Next
     Set rs = conn.Execute("SELECT notes FROM projects WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id"))
@@ -1454,20 +1486,20 @@ Function HandleGetNotes()
         Exit Function
     End If
     On Error Goto 0
-    
+
     If rs.EOF Then
         rs.Close
         conn.Close
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     Dim notesVal2, res2
     notesVal2 = rs("notes").Value
     If IsNull(notesVal2) Then notesVal2 = ""
     rs.Close
     conn.Close
-    
+
     Set res2 = Server.CreateObject("Scripting.Dictionary")
     res2.Add "notes", CStr(notesVal2)
     Response.Write JsonOk(res2)
@@ -1475,27 +1507,27 @@ End Function
 
 Function HandleGetChatHistory()
     RequireAuth()
-    
+
     Dim projectId, folderName, conn, rs, msgs, idx
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     On Error Resume Next
     conn.Execute "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
     On Error Goto 0
-    
+
     Set rs = conn.Execute("SELECT id, role, content, reasoning, tokens_in, tokens_out, duration_seconds, created_at FROM chat_messages WHERE project_id=" & CLng(projectId) & " ORDER BY id ASC")
-    
+
     Set msgs = Server.CreateObject("Scripting.Dictionary")
     idx = 0
     Do While Not rs.EOF
@@ -1524,17 +1556,20 @@ Function HandleGetChatHistory()
     Loop
     rs.Close
     conn.Close
-    
+
     Response.Write JsonOk(msgs)
 End Function
 
 Function HandleKeepAlive()
     RequireAuth()
-    Session.Timeout = 60
+    ' Keep the session alive: the timeout is refreshed on every ping, so a
+    ' long running generation never logs the user out.
+    Session.Timeout = SESSION_TIMEOUT_MINUTES
     Dim d
     Set d = Server.CreateObject("Scripting.Dictionary")
     d.Add "message", "session alive"
     d.Add "timeout", Session.Timeout
+    d.Add "server_time", CStr(Now())
     Response.Write JsonOk(d)
 End Function
 
@@ -1542,20 +1577,20 @@ End Function
 ' history and no backups. Uploaded photos (img folder) are KEPT.
 Function HandleResetProject()
     RequireAuth()
-    
+
     Dim body, projectId, conn, rs, folderName, projectName, projectDir, fso
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = body("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT project_name, folder FROM projects WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id"))
     If rs.EOF Then
@@ -1567,7 +1602,7 @@ Function HandleResetProject()
     projectName = rs("project_name").Value
     folderName = rs("folder").Value
     rs.Close
-    
+
     ' Refuse while a generation is running
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM jobs WHERE project_id=" & CLng(projectId) & " AND status IN ('pending','running') AND cancel=0 AND created_at > datetime('now','-3 hours')")
     If CLng(rs("cnt").Value) > 0 Then
@@ -1577,7 +1612,7 @@ Function HandleResetProject()
         Exit Function
     End If
     rs.Close
-    
+
     ' Clear the prompt history and job records so the AI starts fresh
     On Error Resume Next
     conn.Execute "DELETE FROM prompts WHERE project_id=" & CLng(projectId)
@@ -1587,13 +1622,13 @@ Function HandleResetProject()
     On Error Goto 0
     conn.Execute "UPDATE projects SET updated_at=datetime('now') WHERE id=" & CLng(projectId)
     conn.Close
-    
+
     projectDir = GetProjectDir(folderName)
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
     EnsureDir projectDir
     EnsureDir projectDir & "img" ' photos are kept
     EnsureDir projectDir & "backups"
-    
+
     ' Remove all backups (each backup is a subfolder of backups\)
     Dim bFolder, subPaths, sf, idx2, k2
     If fso.FolderExists(projectDir & "backups") Then
@@ -1608,7 +1643,7 @@ Function HandleResetProject()
             DeleteFolderRecursive fso, subPaths(k2)
         Next
     End If
-    
+
     ' Remove all generated html/css/js files in the project root
     Dim rootFolder, rf, filePaths, ext2
     Set rootFolder = fso.GetFolder(projectDir)
@@ -1624,10 +1659,10 @@ Function HandleResetProject()
     For k2 = 0 To idx2 - 1
         fso.DeleteFile filePaths(k2), True
     Next
-    
+
     ' Lay down the fresh onboarding files
     WriteStarterFiles projectDir, projectName
-    
+
     Response.Write JsonOk("Project reset - your photos were kept")
 End Function
 
@@ -1651,20 +1686,20 @@ End Sub
 ' history are copied, backups are NOT.
 Function HandleCopyProject()
     RequireAuth()
-    
+
     Dim body, projectId, conn, rs, srcName, srcFolder
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = body("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT project_name, folder FROM projects WHERE id=" & CLng(projectId) & " AND user_id=" & Session("user_id"))
     If rs.EOF Then
@@ -1676,7 +1711,7 @@ Function HandleCopyProject()
     srcName = rs("project_name").Value
     srcFolder = rs("folder").Value
     rs.Close
-    
+
     ' Find a free name: "name (copy)", "name (copy 2)", ...
     Dim newName, suffix, cnt
     newName = srcName & " (copy)"
@@ -1689,7 +1724,7 @@ Function HandleCopyProject()
         newName = srcName & " (copy " & suffix & ")"
         suffix = suffix + 1
     Loop
-    
+
     ' New random folder + project row
     Dim newFolder, newId, srcNotes
     srcNotes = ""
@@ -1706,14 +1741,14 @@ Function HandleCopyProject()
     Set rs = conn.Execute("SELECT last_insert_rowid() AS id")
     newId = CLng(rs("id").Value)
     rs.Close
-    
+
     ' Copy the prompt history so the AI keeps its context in the copy
     On Error Resume Next
     conn.Execute "INSERT INTO prompts (project_id, prompt, created_at) SELECT " & newId & ", prompt, created_at FROM prompts WHERE project_id=" & CLng(projectId)
     conn.Execute "INSERT INTO chat_messages (project_id, role, content, reasoning, tokens_in, tokens_out, duration_seconds, created_at) SELECT " & newId & ", role, content, reasoning, tokens_in, tokens_out, duration_seconds, created_at FROM chat_messages WHERE project_id=" & CLng(projectId)
     Err.Clear
     On Error Goto 0
-    
+
     ' Copy all files except the backups folder
     Dim fso, srcDir, dstDir
     srcDir = GetProjectDir(srcFolder)
@@ -1724,7 +1759,7 @@ Function HandleCopyProject()
     End If
     EnsureDir dstDir & "backups"
     EnsureDir dstDir & "img"
-    
+
     ' Return the new project
     Dim pData
     Set pData = Server.CreateObject("Scripting.Dictionary")
@@ -1753,7 +1788,7 @@ Function HandleCopyProject()
     End If
     rs.Close
     conn.Close
-    
+
     Response.Write JsonOk(pData)
 End Function
 
@@ -1773,26 +1808,26 @@ End Sub
 
 Function HandleGetProjectFiles()
     RequireAuth()
-    
+
     Dim projectId, folderName, projectDir, fso, files, idx
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
     Set files = Server.CreateObject("Scripting.Dictionary")
     idx = 0
-    
+
     If fso.FolderExists(projectDir) Then
         Dim folder, file
         Set folder = fso.GetFolder(projectDir)
@@ -1805,7 +1840,7 @@ Function HandleGetProjectFiles()
                 fileData.Add "name", file.Name
                 fileData.Add "size", file.Size
                 fileData.Add "modified", CStr(file.DateLastModified)
-                
+
                 ' Read content
                 content = ReadFileContent(fso, file.Path)
                 If Not IsNull(content) Then
@@ -1813,13 +1848,13 @@ Function HandleGetProjectFiles()
                 Else
                     fileData.Add "content", ""
                 End If
-                
+
                 files.Add idx, fileData
                 idx = idx + 1
             End If
         Next
     End If
-    
+
     Response.Write JsonOk(files)
 End Function
 
@@ -1840,7 +1875,7 @@ Function ReadFileContent(fso, path)
     On Error Resume Next
     Dim stm, content, f, bomCode
     content = ""
-    
+
     Set stm = Server.CreateObject("ADODB.Stream")
     stm.Type = 2
     stm.CharSet = "utf-8"
@@ -1848,7 +1883,7 @@ Function ReadFileContent(fso, path)
     stm.LoadFromFile path
     content = stm.ReadText(-1)
     stm.Close
-    
+
     If Err.Number <> 0 Then
         Err.Clear
         Set f = fso.OpenTextFile(path, 1, False, 0)
@@ -1861,7 +1896,7 @@ Function ReadFileContent(fso, path)
         content = f.ReadAll
         f.Close
     End If
-    
+
     ' Strip a leading UTF-8 BOM character (U+FEFF)
     If Len(content) > 0 Then
         bomCode = AscW(Left(content, 1))
@@ -1869,7 +1904,7 @@ Function ReadFileContent(fso, path)
             content = Mid(content, 2)
         End If
     End If
-    
+
     ReadFileContent = content
     On Error Goto 0
 End Function
@@ -1878,40 +1913,40 @@ End Function
 
 Function HandleUploadImage()
     RequireAuth()
-    
+
     Dim projectId, folderName, projectDir, fso
     projectId = Request.Form("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     Dim imgDir
     imgDir = projectDir & "img\"
     EnsureDir imgDir
-    
+
     If Request.Files.Count = 0 Then
         Response.Write JsonError("No file uploaded", 400)
         Exit Function
     End If
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
-    
+
     ' URL prefix for displaying thumbnails in the app (random folder, no username)
     Dim urlPrefix
     urlPrefix = GetProjectUrlPrefix(folderName) & "img/"
-    
+
     Dim urls, idx, uploadedFile, origName, ext, safeName, savePath
     Set urls = Server.CreateObject("Scripting.Dictionary")
     idx = 0
-    
+
     For Each uploadedFile In Request.Files
         origName = uploadedFile.FileName
         If Len(origName) = 0 Then
@@ -1922,7 +1957,7 @@ Function HandleUploadImage()
                 safeName = MakeTimestamp() & "_" & SafeFileNamePart(fso.GetBaseName(origName)) & "." & ext
                 savePath = imgDir & safeName
                 uploadedFile.SaveAs savePath
-                
+
                 ' Resize if needed
                 On Error Resume Next
                 Dim imgObj
@@ -1940,24 +1975,229 @@ Function HandleUploadImage()
                     End If
                 End If
                 On Error Goto 0
-                
+
                 urls.Add idx, urlPrefix & safeName
                 idx = idx + 1
             End If
         End If
     Next
-    
+
     If idx = 0 Then
         Response.Write JsonError("No valid image files uploaded. Allowed: jpg, jpeg, png, gif, webp, bmp, avif", 400)
         Exit Function
     End If
-    
+
     Dim result
     Set result = Server.CreateObject("Scripting.Dictionary")
     result.Add "url", urls(0)
     result.Add "urls", urls
     result.Add "count", idx
-    
+
+    Response.Write JsonOk(result)
+End Function
+
+' =================== IMAGE EDIT (rotate / black & white / sepia) ===================
+' The browser rotates the photo and applies the effect on a canvas, then uploads
+' the result here. The first edit keeps an untouched copy in img\_originals\ plus
+' the chosen settings (<name>.edit.txt), so the editor always starts from the
+' original (effects never stack) and the user can go back to the original.
+' _originals is not part of the website: list_images, the AI prompt and the zip
+' download only look at the files directly in img\.
+
+Function IsImageExt(ext)
+    Dim e
+    e = LCase(ext)
+    IsImageExt = (e = "jpg" Or e = "jpeg" Or e = "png" Or e = "gif" Or e = "webp" Or e = "bmp" Or e = "avif")
+End Function
+
+' Name of the kept original of a photo (matched on base name, the extension may
+' differ when e.g. a .bmp was saved as .jpg), or "" when there is none
+Function FindOriginalImage(fso, origDir, baseName)
+    Dim fld, f
+    FindOriginalImage = ""
+    If Not fso.FolderExists(origDir) Then Exit Function
+    Set fld = fso.GetFolder(origDir)
+    For Each f In fld.Files
+        If IsImageExt(fso.GetExtensionName(f.Name)) Then
+            If LCase(fso.GetBaseName(f.Name)) = LCase(baseName) Then
+                FindOriginalImage = f.Name
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' A plain photo file name inside img\ (no folders, no traversal, image extension)
+Function IsSafeImageFileName(fso, name)
+    IsSafeImageFileName = False
+    If Len(name) = 0 Or Len(name) > 200 Then Exit Function
+    If ContainsPathTraversal(name) Then Exit Function
+    If InStr(name, "/") > 0 Or InStr(name, "\") > 0 Then Exit Function
+    IsSafeImageFileName = IsImageExt(fso.GetExtensionName(name))
+End Function
+
+Function NormalizeRotation(v)
+    Dim r
+    r = 0
+    If IsNumeric(v) Then r = CLng(v)
+    r = ((r Mod 360) + 360) Mod 360
+    If r <> 90 And r <> 180 And r <> 270 Then r = 0
+    NormalizeRotation = r
+End Function
+
+Function NormalizeEffect(v)
+    Dim e
+    e = LCase(Trim(CStr(v)))
+    If e <> "grayscale" And e <> "sepia" Then e = "none"
+    NormalizeEffect = e
+End Function
+
+' Settings of the last edit ("90|sepia") -> Array(rotation, effect)
+Function ReadImageEditSettings(fso, origDir, baseName)
+    Dim path, txt, parts
+    ReadImageEditSettings = Array(0, "none")
+    path = origDir & baseName & ".edit.txt"
+    If Not fso.FileExists(path) Then Exit Function
+    txt = Trim(Replace(Replace(ReadFileContent(fso, path), vbCr, ""), vbLf, ""))
+    If Len(txt) > 0 Then
+        If AscW(Left(txt, 1)) = 65279 Then txt = Mid(txt, 2)
+    End If
+    parts = Split(txt, "|")
+    If UBound(parts) >= 1 Then
+        ReadImageEditSettings = Array(NormalizeRotation(parts(0)), NormalizeEffect(parts(1)))
+    End If
+End Function
+
+Function HandleEditImage()
+    RequireAuth()
+
+    Dim projectId, filename, restore, folderName, projectDir, imgDir, origDir, fso, baseName, origName, result
+    Set fso = Server.CreateObject("Scripting.FileSystemObject")
+    projectId = Request.Form("project_id")
+    filename = Request.Form("filename")
+    restore = Request.Form("restore")
+
+    If Len(projectId) = 0 Or Not IsNumeric(projectId) Then
+        Response.Write JsonError("project_id required", 400)
+        Exit Function
+    End If
+    If Not IsSafeImageFileName(fso, filename) Then
+        Response.Write JsonError("Invalid filename", 400)
+        Exit Function
+    End If
+
+    folderName = GetOwnedProjectFolder(projectId)
+    If IsNull(folderName) Then
+        Response.Write JsonError("Project not found", 404)
+        Exit Function
+    End If
+
+    ' Refuse while a generation is running (the build is reading the photos)
+    Dim conn, rs, busy
+    Set conn = OpenDB()
+    Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM jobs WHERE project_id=" & CLng(projectId) & " AND status IN ('pending','running') AND cancel=0 AND created_at > datetime('now','-3 hours')")
+    busy = (CLng(rs("cnt").Value) > 0)
+    rs.Close
+    conn.Close
+    If busy Then
+        Response.Write JsonError("A generation is running for this project. Edit the photo when it has finished.", 409)
+        Exit Function
+    End If
+
+    projectDir = GetProjectDir(folderName)
+    imgDir = projectDir & "img\"
+    origDir = imgDir & "_originals\"
+
+    If Not fso.FileExists(imgDir & filename) Then
+        Response.Write JsonError("Image not found", 404)
+        Exit Function
+    End If
+
+    baseName = fso.GetBaseName(filename)
+    origName = FindOriginalImage(fso, origDir, baseName)
+    Set result = Server.CreateObject("Scripting.Dictionary")
+
+    ' ---- Back to the original photo ----
+    If restore = "1" Then
+        If Len(origName) > 0 Then
+            If LCase(origName) <> LCase(filename) Then fso.DeleteFile imgDir & filename, True
+            fso.CopyFile origDir & origName, imgDir & origName, True
+            fso.DeleteFile origDir & origName, True
+            If fso.FileExists(origDir & baseName & ".edit.txt") Then fso.DeleteFile origDir & baseName & ".edit.txt", True
+            result.Add "filename", origName
+            result.Add "restored", True
+        Else
+            result.Add "filename", filename
+            result.Add "restored", False
+        End If
+        result.Add "has_original", False
+        Response.Write JsonOk(result)
+        Exit Function
+    End If
+
+    ' ---- Save the edited photo ----
+    If Request.Files.Count = 0 Then
+        Response.Write JsonError("No file uploaded", 400)
+        Exit Function
+    End If
+
+    Dim upFile, f, newExt, newName, tmpPath, rotation, effect
+    For Each f In Request.Files
+        Set upFile = f
+        Exit For
+    Next
+    newExt = LCase(fso.GetExtensionName(upFile.FileName))
+    If newExt <> "jpg" And newExt <> "jpeg" And newExt <> "png" And newExt <> "webp" Then
+        Response.Write JsonError("The edited photo must be jpg, png or webp", 400)
+        Exit Function
+    End If
+    newName = baseName & "." & newExt
+    rotation = NormalizeRotation(Request.Form("rotation"))
+    effect = NormalizeEffect(Request.Form("effect"))
+
+    tmpPath = projectDir & "_imgedit_" & MakeTimestamp() & "." & newExt
+    upFile.SaveAs tmpPath
+
+    ' Make sure it really is an image, and cap the width at 1920px like an upload
+    Dim imgObj, okImg, ratio3, newSz3, resized3
+    okImg = False
+    On Error Resume Next
+    Set imgObj = ASPPY.Image.Image.Open(tmpPath)
+    If Err.Number = 0 Then
+        okImg = (imgObj.Width > 0 And imgObj.Height > 0)
+        If okImg And imgObj.Width > 1920 Then
+            ratio3 = 1920.0 / CDbl(imgObj.Width)
+            newSz3 = Array(1920, CInt(CDbl(imgObj.Height) * ratio3))
+            Set resized3 = imgObj.Resize(newSz3)
+            resized3.Save tmpPath
+            Set resized3 = Nothing
+        End If
+    End If
+    Set imgObj = Nothing
+    Err.Clear
+    On Error Goto 0
+    If Not okImg Then
+        If fso.FileExists(tmpPath) Then fso.DeleteFile tmpPath, True
+        Response.Write JsonError("The edited photo is not a valid image", 400)
+        Exit Function
+    End If
+
+    ' First edit: keep the untouched original
+    If Len(origName) = 0 Then
+        If Not fso.FolderExists(imgDir & "_originals") Then fso.CreateFolder imgDir & "_originals"
+        fso.CopyFile imgDir & filename, origDir & filename, True
+    End If
+    WriteFileUtf8 origDir & baseName & ".edit.txt", rotation & "|" & effect
+
+    If LCase(newName) <> LCase(filename) Then fso.DeleteFile imgDir & filename, True
+    fso.CopyFile tmpPath, imgDir & newName, True
+    fso.DeleteFile tmpPath, True
+
+    result.Add "filename", newName
+    result.Add "url", GetProjectUrlPrefix(folderName) & "img/" & newName
+    result.Add "has_original", True
+    result.Add "rotation", rotation
+    result.Add "effect", effect
     Response.Write JsonOk(result)
 End Function
 
@@ -2028,21 +2268,21 @@ Sub NotifyJobDone(jobId)
     jStatus = rs("status").Value
     rs.Close
     conn.Close
-    
+
     If notify <> 1 Or Len(email) = 0 Then Exit Sub
     If jStatus <> "done" And jStatus <> "error" Then Exit Sub
-    
+
     Dim subject, bodyTpl, publicUrl, statusText
     publicUrl = GetConfigValue("public_url")
     If Len(publicUrl) = 0 Then publicUrl = "http://localhost:8080"
     If Right(publicUrl, 1) = "/" Then publicUrl = Left(publicUrl, Len(publicUrl) - 1)
-    
+
     If jStatus = "done" Then
         statusText = "completed successfully"
     Else
         statusText = "failed"
     End If
-    
+
     subject = GetConfigValue("notify_email_subject")
     If Len(subject) = 0 Then subject = "Your website generation has finished"
     bodyTpl = GetConfigValue("notify_email_body")
@@ -2051,7 +2291,7 @@ Sub NotifyJobDone(jobId)
     bodyTpl = Replace(bodyTpl, "{project}", projName)
     bodyTpl = Replace(bodyTpl, "{status}", statusText)
     bodyTpl = Replace(bodyTpl, "{link}", publicUrl)
-    
+
     SendMail email, subject, bodyTpl
     On Error Goto 0
 End Sub
@@ -2062,7 +2302,7 @@ End Sub
 Function RunGeneration(username, projectId, projectName, folderName, userPrompt, jobId)
     Dim res
     Set res = Server.CreateObject("Scripting.Dictionary")
-    
+
     ' Get LLM config
     Dim conn, rs
     Dim llmEndpoint, llmModel, llmApiKey, systemPrompt, enableWikipedia, llmParams
@@ -2079,47 +2319,56 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
     Loop
     rs.Close
     conn.Close
-    
+
     ' Single-file mode: no section markers / patch mode anymore.
     Dim sectionsEnabled
     sectionsEnabled = False
-    
+
     If Len(llmEndpoint) = 0 Then
         res.Add "ok", False
         res.Add "error", "LLM endpoint not configured. Admin must set it up first."
         Set RunGeneration = res
         Exit Function
     End If
-    
+
     Dim projectDir, fso
     projectDir = GetProjectDir(folderName)
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
-    
+
     If Not fso.FolderExists(projectDir) Then
         EnsureDir projectDir
         EnsureDir projectDir & "img"
         EnsureDir projectDir & "backups"
     End If
-    
+
     ' Read existing project file (single-file: only index.html matters)
     Dim existingIndex, existingCss, existingJs, fc
     existingIndex = ""
     existingCss = ""
     existingJs = ""
-    
+
     If fso.FileExists(projectDir & "index.html") Then
         fc = ReadFileContent(fso, projectDir & "index.html")
         If Not IsNull(fc) Then existingIndex = fc
     End If
-    
+
     Dim fullPrompt, wikienabled
     wikienabled = (enableWikipedia = "1")
-    
+
     ' Collect image paths (relative: img/...) from the project's img folder
     Dim imgUrls, imgDir
     imgDir = projectDir & "img\"
     imgUrls = GetImageUrls(imgDir)
-    
+
+    ' What did the AI see in the uploaded photos? (visual analysis + alt text)
+    Dim imgAnalysis, imgNotes
+    Set imgAnalysis = LoadImageAnalysis(projectId)
+    imgNotes = BuildImageAnalysisNotes(imgUrls, imgAnalysis)
+
+    ' The photo the user picked as hero background (relative path, or "")
+    Dim heroImg
+    heroImg = ResolveHeroImageUrl(imgUrls, GetProjectHeroImage(projectId))
+
     ' Load the last 5 prompts for this project (oldest first) as conversation context
     Dim promptHistory, hrs, histConn
     promptHistory = ""
@@ -2142,9 +2391,9 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
             promptHistory = promptHistory & "- " & histLines(hj) & vbCrLf
         End If
     Next
-    
-    fullPrompt = buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled)
-    
+
+    fullPrompt = buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imgNotes, heroImg)
+
     ' LLM call with up to 2 retries (3 attempts total). Accepts a complete
     ' document first (even when it echoes old ID markers), otherwise merges
     ' echoed partial <!--ID:n--> blocks into the existing tagged document.
@@ -2337,32 +2586,32 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
         Set RunGeneration = res
         Exit Function
     End If
-    
+
     ' Create backup of the current index.html
     Dim backupDir, ts
     ts = MakeTimestamp()
     backupDir = projectDir & "backups\" & ts & "\"
     EnsureDir backupDir
-    
+
     If fso.FileExists(projectDir & "index.html") Then
         fso.CopyFile projectDir & "index.html", backupDir & "index.html"
     End If
-    
+
     ' Write the single self-contained file
     Dim fileCount, patchCount
     fileCount = 1
     patchCount = 0
     WriteFileUtf8 projectDir & "index.html", newIndexContent
-    
+
     ' Remove legacy external files: single-file output must not reference them
     On Error Resume Next
     If fso.FileExists(projectDir & "style.css") Then fso.DeleteFile projectDir & "style.css", True
     If fso.FileExists(projectDir & "script.js") Then fso.DeleteFile projectDir & "script.js", True
     On Error Goto 0
-    
+
     Dim nic
     nic = newIndexContent
-    
+
     ' Social sharing (Facebook / WhatsApp / LinkedIn): inject Open Graph tags
     ' with ABSOLUTE urls so link previews show the site's photo.
     Dim ogHtml, ogPublic, ogSite, ogImg, ogResult
@@ -2393,6 +2642,14 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
                 WriteFileUtf8 projectDir & "index.html", guardedHtml
                 finalHtml = guardedHtml
             End If
+            ' Every uploaded photo gets a short alt attribute (AI alt text when
+            ' the photo was analyzed, a readable fallback otherwise)
+            Dim altHtml
+            altHtml = EnsureImageAltAttributes(finalHtml, imgAnalysis)
+            If altHtml <> finalHtml Then
+                WriteFileUtf8 projectDir & "index.html", altHtml
+                finalHtml = altHtml
+            End If
             finalTagged = TagDocument(StripIdMarkers(finalHtml))
             If Len(finalTagged) > 0 Then
                 If finalTagged <> finalHtml Then
@@ -2401,7 +2658,7 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
             End If
         End If
     End If
-    
+
     ' Update project timestamp + record this prompt in the history
     Set conn = OpenDB()
     conn.Execute "UPDATE projects SET updated_at=datetime('now') WHERE id=" & CLng(projectId)
@@ -2421,7 +2678,7 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
     End If
     On Error Goto 0
     conn.Close
-    
+
     ' Build stats suffix: token usage (when reported by the LLM) + duration
     Dim tokIn, tokOut, statsTxt, durTxt, tpsTxt
     tokIn = 0
@@ -2453,17 +2710,17 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
         statsTxt = durTxt
         If Len(tpsTxt) > 0 Then statsTxt = statsTxt & ", " & tpsTxt
     End If
-    
+
     Dim msgTxt
     msgTxt = "Website generated successfully (" & statsTxt & ")"
-    
+
     ' Persist assistant message to chat history
     Set conn = OpenDB()
     On Error Resume Next
     conn.Execute "INSERT INTO chat_messages (project_id, role, content, reasoning, tokens_in, tokens_out, duration_seconds) VALUES (" & CLng(projectId) & ", 'assistant', " & SqlEscape(msgTxt) & ", " & SqlEscape(aiReasoning) & ", " & CLng(tokIn) & ", " & CLng(tokOut) & ", " & CLng(genSecs) & ")"
     On Error Goto 0
     conn.Close
-    
+
     res.Add "ok", True
     res.Add "message", msgTxt
     res.Add "backup", "backups/" & ts
@@ -2481,12 +2738,12 @@ End Function
 Function SpawnWorker(jobId, token)
     On Error Resume Next
     Dim internalUrl, workerUrl, pyCode, ret
-    
+
     internalUrl = GetConfigValue("internal_url")
     If Len(internalUrl) = 0 Then internalUrl = "http://127.0.0.1:8080"
     If Right(internalUrl, 1) = "/" Then internalUrl = Left(internalUrl, Len(internalUrl) - 1)
     workerUrl = internalUrl & "/api.asp?action=generate_worker&job_id=" & jobId & "&token=" & token
-    
+
     pyCode = "import subprocess, sys" & vbLf
     pyCode = pyCode & "child = 'import urllib.request,sys' + chr(10) + 'try:' + chr(10) + '    urllib.request.urlopen(sys.argv[1], timeout=28800).read()' + chr(10) + 'except Exception:' + chr(10) + '    pass'" & vbLf
     pyCode = pyCode & "kw = {}" & vbLf
@@ -2496,9 +2753,9 @@ Function SpawnWorker(jobId, token)
     pyCode = pyCode & "    kw['start_new_session'] = True" & vbLf
     pyCode = pyCode & "subprocess.Popen([sys.executable, '-c', child, ASPPY_ARGS], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **kw)" & vbLf
     pyCode = pyCode & "ASPPY_RETURN('ok')"
-    
+
     ret = ASPPY.ExecutePython(pyCode, workerUrl, 20)
-    
+
     If Err.Number <> 0 Then
         Err.Clear
         SpawnWorker = False
@@ -2512,32 +2769,32 @@ End Function
 
 Function HandleGenerateWebsite()
     RequireAuth()
-    
+
     Dim body, projectId, prompt, conn, rs, projectName, folderName, username, notifyFlag, userEmail
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = body("project_id")
     prompt = body("prompt")
-    
+
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     If Len(prompt) = 0 Then
         Response.Write JsonError("prompt required", 400)
         Exit Function
     End If
-    
+
     notifyFlag = 0
     If body.Exists("notify") Then
         If body("notify") = True Or CStr(body("notify")) = "1" Or CStr(body("notify")) = "True" Then notifyFlag = 1
     End If
-    
+
     projectName = GetOwnedProjectName(projectId)
     If IsNull(projectName) Then
         Response.Write JsonError("Project not found", 404)
@@ -2545,10 +2802,10 @@ Function HandleGenerateWebsite()
     End If
     folderName = GetOwnedProjectFolder(projectId)
     username = Session("username")
-    
+
     Set conn = OpenDB()
     EnsureJobsTable conn
-    
+
     ' Refuse a new prompt while a generation for this project is still running
     Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM jobs WHERE project_id=" & CLng(projectId) & " AND status IN ('pending','running') AND cancel=0 AND created_at > datetime('now','-3 hours')")
     If CLng(rs("cnt").Value) > 0 Then
@@ -2558,7 +2815,7 @@ Function HandleGenerateWebsite()
         Exit Function
     End If
     rs.Close
-    
+
     ' The user's email, for the optional completion notification
     userEmail = ""
     Set rs = conn.Execute("SELECT email FROM users WHERE id=" & Session("user_id"))
@@ -2566,7 +2823,7 @@ Function HandleGenerateWebsite()
         If Not IsNull(rs("email").Value) Then userEmail = rs("email").Value
     End If
     rs.Close
-    
+
     ' Persist user message to chat history immediately (so reload shows it while generating)
     On Error Resume Next
     conn.Execute "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
@@ -2581,8 +2838,8 @@ Function HandleGenerateWebsite()
     jobId = CLng(rs("id").Value)
     rs.Close
     conn.Close
-    Session.Timeout = 60
-    
+    Session.Timeout = SESSION_TIMEOUT_MINUTES
+
     ' Try to run async via a detached worker; fall back to synchronous
     If SpawnWorker(jobId, token) Then
         Dim jobResult
@@ -2593,7 +2850,7 @@ Function HandleGenerateWebsite()
         ' Synchronous fallback (no ASP_PY_ALLOW_PYTHON): blocks until done
         Dim genRes
         Set genRes = RunGeneration(username, projectId, projectName, folderName, prompt, jobId)
-        
+
         Set conn = OpenDB()
         If genRes.Exists("cancelled") Or JobIsCancelled(jobId) Then
             conn.Execute "UPDATE jobs SET status='cancelled', result=" & SqlEscape(ASPPY.JSON.Encode(genRes)) & " WHERE id=" & jobId
@@ -2603,9 +2860,9 @@ Function HandleGenerateWebsite()
             conn.Execute "UPDATE jobs SET status='error', result=" & SqlEscape(ASPPY.JSON.Encode(genRes)) & " WHERE id=" & jobId
         End If
         conn.Close
-        
+
         NotifyJobDone jobId
-        
+
         If genRes("ok") Then
             Response.Write JsonOk(genRes)
         Else
@@ -2619,12 +2876,12 @@ Function HandleGenerateWorker()
     Dim jobId, token, conn, rs
     jobId = Request.QueryString("job_id")
     token = Request.QueryString("token")
-    
+
     If Len(jobId) = 0 Or Len(token) = 0 Then
         Response.Write JsonError("job_id and token required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     EnsureJobsTable conn
     Set rs = conn.Execute("SELECT id, token, project_id, project_name, username, folder, prompt, status FROM jobs WHERE id=" & CLng(jobId))
@@ -2634,21 +2891,21 @@ Function HandleGenerateWorker()
         Response.Write JsonError("Job not found", 404)
         Exit Function
     End If
-    
+
     If rs("token").Value <> token Then
         rs.Close
         conn.Close
         Response.Write JsonError("Invalid token", 403)
         Exit Function
     End If
-    
+
     If rs("status").Value <> "pending" Then
         rs.Close
         conn.Close
         Response.Write JsonError("Job already processed", 409)
         Exit Function
     End If
-    
+
     Dim wProjectId, wProjectName, wUsername, wFolder, wPrompt
     wProjectId = CLng(rs("project_id").Value)
     wProjectName = rs("project_name").Value
@@ -2656,13 +2913,13 @@ Function HandleGenerateWorker()
     wFolder = rs("folder").Value
     wPrompt = rs("prompt").Value
     rs.Close
-    
+
     conn.Execute "UPDATE jobs SET status='running' WHERE id=" & CLng(jobId)
     conn.Close
-    
+
     Dim genRes
     Set genRes = RunGeneration(wUsername, wProjectId, wProjectName, wFolder, wPrompt, CLng(jobId))
-    
+
     Set conn = OpenDB()
     If genRes.Exists("cancelled") Or JobIsCancelled(jobId) Then
         conn.Execute "UPDATE jobs SET status='cancelled', result=" & SqlEscape(ASPPY.JSON.Encode(genRes)) & " WHERE id=" & CLng(jobId)
@@ -2672,23 +2929,23 @@ Function HandleGenerateWorker()
         conn.Execute "UPDATE jobs SET status='error', result=" & SqlEscape(ASPPY.JSON.Encode(genRes)) & " WHERE id=" & CLng(jobId)
     End If
     conn.Close
-    
+
     NotifyJobDone jobId
-    
+
     Response.Write JsonOk("worker finished")
 End Function
 
 ' Status polling endpoint for the frontend
 Function HandleGenerateStatus()
     RequireAuth()
-    
+
     Dim jobId, conn, rs
     jobId = Request.QueryString("job_id")
     If Len(jobId) = 0 Then
         Response.Write JsonError("job_id required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     EnsureJobsTable conn
     Set rs = conn.Execute("SELECT username, status, result FROM jobs WHERE id=" & CLng(jobId))
@@ -2698,20 +2955,20 @@ Function HandleGenerateStatus()
         Response.Write JsonError("Job not found", 404)
         Exit Function
     End If
-    
+
     If rs("username").Value <> Session("username") Then
         rs.Close
         conn.Close
         Response.Write JsonError("Access denied", 403)
         Exit Function
     End If
-    
+
     Dim statusResult, jStatus, jResult
     jStatus = rs("status").Value
     jResult = rs("result").Value
     rs.Close
     conn.Close
-    
+
     Set statusResult = Server.CreateObject("Scripting.Dictionary")
     statusResult.Add "status", jStatus
     If Len(jResult) > 0 Then
@@ -2719,27 +2976,27 @@ Function HandleGenerateStatus()
         statusResult.Add "result", ASPPY.JSON.Decode(jResult)
         On Error Goto 0
     End If
-    
+
     Response.Write JsonOk(statusResult)
 End Function
 
 ' Cancel an in-progress generation job (e.g. after accidentally pressing Enter)
 Function HandleCancelGeneration()
     RequireAuth()
-    
+
     Dim body, jobId, conn, rs, jStatus
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     jobId = body("job_id")
     If Len(jobId) = 0 Then
         Response.Write JsonError("job_id required", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     EnsureJobsTable conn
     Set rs = conn.Execute("SELECT username, status FROM jobs WHERE id=" & CLng(jobId))
@@ -2749,30 +3006,30 @@ Function HandleCancelGeneration()
         Response.Write JsonError("Job not found", 404)
         Exit Function
     End If
-    
+
     If rs("username").Value <> Session("username") Then
         rs.Close
         conn.Close
         Response.Write JsonError("Access denied", 403)
         Exit Function
     End If
-    
+
     jStatus = rs("status").Value
     rs.Close
-    
+
     If jStatus <> "pending" And jStatus <> "running" Then
         conn.Close
         Response.Write JsonError("Job is not running (status: " & jStatus & ")", 409)
         Exit Function
     End If
-    
+
     conn.Execute "UPDATE jobs SET cancel=1 WHERE id=" & CLng(jobId)
     If jStatus = "pending" Then
         ' Not picked up yet: mark cancelled right away (the worker will refuse it)
         conn.Execute "UPDATE jobs SET status='cancelled' WHERE id=" & CLng(jobId)
     End If
     conn.Close
-    
+
     Response.Write JsonOk("Generation cancelled. Any result from this job will be discarded.")
 End Function
 
@@ -2780,31 +3037,31 @@ End Function
 ' UI can pick up polling again after the user navigated away and back.
 Function HandleActiveJob()
     RequireAuth()
-    
+
     Dim projectId, folderName, conn, rs
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     EnsureJobsTable conn
     Set rs = conn.Execute("SELECT id, status, prompt, notify FROM jobs WHERE project_id=" & CLng(projectId) & " AND username=" & SqlEscape(Session("username")) & " AND status IN ('pending','running') AND cancel=0 AND created_at > datetime('now','-3 hours') ORDER BY id DESC LIMIT 1")
-    
+
     If rs.EOF Then
         rs.Close
         conn.Close
         Response.Write JsonOk(Null)
         Exit Function
     End If
-    
+
     Dim job
     Set job = Server.CreateObject("Scripting.Dictionary")
     job.Add "job_id", CLng(rs("id").Value)
@@ -2813,7 +3070,7 @@ Function HandleActiveJob()
     job.Add "notify", CLng(rs("notify").Value)
     rs.Close
     conn.Close
-    
+
     Response.Write JsonOk(job)
 End Function
 
@@ -2840,31 +3097,45 @@ Function GetImageUrls(imgDir)
     On Error Goto 0
 End Function
 
-Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled)
+Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imageNotes, heroImage)
     Dim sb
     sb = ""
-    
+
     If Len(systemPrompt) > 0 Then
         sb = sb & systemPrompt & vbCrLf & vbCrLf
     End If
-    
+
     sb = sb & "You build a complete website based on the user's description." & vbCrLf
-    
+
     Dim dtNow, dayName2
     dtNow = Now()
     dayName2 = WeekdayName(Weekday(dtNow))
     sb = sb & "Current date and time: " & dayName2 & " " & Year(dtNow) & "-" & Right("0" & Month(dtNow), 2) & "-" & Right("0" & Day(dtNow), 2) & " " & Right("0" & Hour(dtNow), 2) & ":" & Right("0" & Minute(dtNow), 2) & vbCrLf & vbCrLf
-    
+
     If Len(imgUrls) > 0 Then
         sb = sb & "AVAILABLE IMAGES (use these RELATIVE paths EXACTLY as written, e.g. src=""img/photo.jpg"". Never prefix them with a slash, folder or domain):" & vbCrLf
         sb = sb & imgUrls & vbCrLf & vbCrLf
     End If
-    
+
+    If Len(heroImage) > 0 Then
+        sb = sb & "HERO BACKGROUND IMAGE (chosen by the user - mandatory):" & vbCrLf
+        sb = sb & "- Use " & heroImage & " (exactly this relative path) as the full-bleed BACKGROUND image of the hero section, via CSS background-image with background-size: cover and background-position: center." & vbCrLf
+        sb = sb & "- Put a dark gradient overlay on top of it so the hero heading and buttons stay readable." & vbCrLf
+        sb = sb & "- If the existing site uses another photo as hero background, replace it with this one. Do not use this photo again elsewhere on the page unless the user asks for it." & vbCrLf & vbCrLf
+    End If
+
+    If Len(imageNotes) > 0 Then
+        sb = sb & "PHOTO ANALYSIS (the AI looked at the uploaded photos BEFORE building this site - use these descriptions to place every photo where it fits best):" & vbCrLf
+        sb = sb & imageNotes & vbCrLf
+        sb = sb & "Use the suggested alt text for these photos (translate it to the website language if needed, but keep it short and descriptive)." & vbCrLf
+        sb = sb & "Every <img> that points to an uploaded photo MUST have a non-empty alt attribute." & vbCrLf & vbCrLf
+    End If
+
     If wikienabled Then
         sb = sb & "WIKIPEDIA TOOLS AVAILABLE:" & vbCrLf
         sb = sb & "You have access to Wikipedia search tools. Use them to research topics and get accurate, up-to-date information for the website content. Available functions: search_wikipedia (by query) and get_wikipedia_page (by exact title)." & vbCrLf & vbCrLf
     End If
-    
+
     sb = sb & "SINGLE-FILE HTML BUILDER:" & vbCrLf
     sb = sb & "You build complete, self-contained single-file websites, using Bootstrap 5 (latest version, via CDN)." & vbCrLf
     sb = sb & "ALWAYS output exactly ONE complete index.html document and nothing else." & vbCrLf
@@ -2881,6 +3152,17 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
     sb = sb & "- Use Bootstrap 5 classes and components (navbar, cards, grid, carousel, etc.) as the foundation of the layout." & vbCrLf
     sb = sb & "- For UI elements, icons, and logos use inline SVG or Bootstrap Icons." & vbCrLf
     sb = sb & "- Write ALL website content (headings, paragraphs, buttons, labels) in the SAME LANGUAGE as the USER REQUEST below." & vbCrLf & vbCrLf
+    sb = sb & "FUNCTIONAL CONSTRAINTS (mandatory - the website must stand on its own and work 100%):" & vbCrLf
+    sb = sb & "- NO FORMS. Autonome has NO backend or API to receive submitted data, so a form can never work. Never output <form>, and never build contact, newsletter, booking, reservation, quote, login, registration, search or comment forms - not even fake ones that only show a 'thank you' message. No <input>, <textarea> or <select> used to collect user data." & vbCrLf
+    sb = sb & "- If the user asks for a contact form, booking form, newsletter signup or similar: build a contact/info section instead with clickable mailto: and tel: links, the address, opening hours and (if known) a link to the location on a map. Do this silently in the website; do not explain it." & vbCrLf
+    sb = sb & "- Use ONLY e-mail addresses, phone numbers, addresses and URLs that the user provided (in this request, the previous requests or the existing site). Never invent them; if they are unknown, leave that link out rather than using a fake one." & vbCrLf
+    sb = sb & "- ONLY WORKING LINKS AND BUTTONS. Every <a> and every <button> must do something real when clicked. FORBIDDEN: href=""#"", href="""", href=""javascript:void(0)"" or any javascript: URL, links to pages that do not exist (about.html, contact.html, /blog, ...), example.com or other placeholder URLs, and buttons without an action." & vbCrLf
+    sb = sb & "- Allowed link targets: in-page anchors to an id that EXISTS on this page (e.g. href=""#about"" only if an element with id=""about"" exists), mailto: and tel: links, and real external URLs that you are certain exist (e.g. the user's own domain or social profiles given in the request). When in doubt, leave the link out." & vbCrLf
+    sb = sb & "- Buttons must have a working action: open a Bootstrap modal/collapse/offcanvas/carousel whose target id exists (data-bs-toggle + data-bs-target), scroll to an existing section, or run JavaScript that is present in the inline <script>. Use <button type=""button""> (not <a href=""#"">) for modal, collapse and other JS triggers." & vbCrLf
+    sb = sb & "- Social media icons/links ONLY when the user provided the actual profile URLs; otherwise omit them completely. No 'Read more', 'Buy now' or 'Learn more' buttons that lead nowhere." & vbCrLf
+    sb = sb & "- The site is ONE page (index.html only): every navbar item links to a section on this page. Do not invent shops, accounts, carts, member areas or other features that would need a server." & vbCrLf
+    sb = sb & "- Before answering, check every href and every button in your output against these rules and fix any violation." & vbCrLf & vbCrLf
+
     sb = sb & "IMAGE STRATEGY:" & vbCrLf
     sb = sb & "1. In case uploaded imagelinks are provided below, use them (RELATIVE paths EXACTLY as written, e.g. src=""img/photo.jpg"")!" & vbCrLf
     sb = sb & "2. In case NO uploaded images are provided, or only 1 or 2, attempt to use real, working URLs for public domain or hotlink-friendly photos where contextually appropriate." & vbCrLf
@@ -2889,7 +3171,11 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
     sb = sb & "5. For UI elements, icons, and logos, use inline SVGs or Bootstrap Icons." & vbCrLf
     sb = sb & "6. For gallery-sections, use lightbox to display an image or video in a full-screen overlay." & vbCrLf & vbCrLf
     sb = sb & "DESIGN GUIDELINES:" & vbCrLf
-    sb = sb & "- Start with a strong hero section; use an uploaded image there if available" & vbCrLf
+    If Len(heroImage) > 0 Then
+        sb = sb & "- Start with a strong hero section with " & heroImage & " as its background image (see HERO BACKGROUND IMAGE above)" & vbCrLf
+    Else
+        sb = sb & "- Start with a strong hero section; use an uploaded image there if available" & vbCrLf
+    End If
     sb = sb & "- Consistent spacing: py-5 for sections, generous whitespace, mb-4 between elements" & vbCrLf
     sb = sb & "- One cohesive color palette: a single primary accent color, neutrals for the rest" & vbCrLf
     sb = sb & "- Max 2 fonts; Google Fonts are allowed via a <link> tag in index.html" & vbCrLf
@@ -2903,9 +3189,9 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
     sb = sb & "- Every Bootstrap .row sits inside a .container/.container-fluid (bare rows cause horizontal overflow); no fixed pixel widths on mobile; avoid 100vw full-bleed." & vbCrLf
     sb = sb & "- Buttons/links wrap (flex-wrap), stay >=44px tall and inside the viewport; images always max-width:100% + height:auto (or Bootstrap img-fluid); long headings break with overflow-wrap." & vbCrLf
     sb = sb & "- A small responsive safety net (viewport, overflow-x guard) is injected automatically, but author mobile-first CSS yourself anyway." & vbCrLf & vbCrLf
-    
+
     sb = sb & "SEO & ACCESSIBILITY (mandatory):" & vbCrLf
-    sb = sb & "- Every <img> must have a meaningful alt attribute" & vbCrLf
+    sb = sb & "- Every <img> must have a meaningful alt attribute (never omit it, never leave it empty). For uploaded photos use the suggested alt text from the PHOTO ANALYSIS block." & vbCrLf
     sb = sb & "- Include a descriptive <title> and <meta name=""description""> in <head>" & vbCrLf
     sb = sb & "- Exactly ONE <h1> per page; headings in logical order (h1 then h2 then h3)" & vbCrLf
     sb = sb & "- Ensure sufficient color contrast between text and background" & vbCrLf
@@ -2914,15 +3200,15 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
 
     sb = sb & "LEGAL / COOKIE & PRIVACY (mandatory, always include in EVERY generation, in the SAME LANGUAGE as the website):" & vbCrLf
     sb = sb & "- Cookie notice: add a Bootstrap 5 modal with id=""cookieModal"" (class=""modal fade"", tabindex=""-1""). It MUST show only once: on DOMContentLoaded check if !localStorage.getItem('cookieConsent') then new bootstrap.Modal(document.getElementById('cookieModal')).show(). On Accept/Reject/Close store localStorage.setItem('cookieConsent','accepted'|'rejected'|'dismissed') and never show again. Modal body must list cookies actually used on the site (if any): at minimum functional/localStorage, and if the design embeds analytics, maps, video, fonts etc. mention them explicitly; otherwise explicitly state that no tracking/marketing cookies are used. Include two buttons: Accept (id=""cookieAccept"") and Reject/Close (id=""cookieReject""). All texts in the website language. Put the JS logic in the inline <script> block before </body>." & vbCrLf
-    sb = sb & "- Privacy statement: add a second Bootstrap 5 modal with id=""privacyModal"" containing a concise but complete privacy statement (data controller, what is collected, purpose, legal basis, retention, user rights, contact). Also in the website language." & vbCrLf
+    sb = sb & "- Privacy statement: add a second Bootstrap 5 modal with id=""privacyModal"" containing a concise but complete privacy statement (data controller, what is collected, purpose, legal basis, retention, user rights, contact). The site has no forms, so do not claim that form data is collected. Also in the website language." & vbCrLf
     ' FIXED: Added the word "custom" before JS here as well for consistency.
-    sb = sb & "- Footer MUST contain two links/buttons that open the modals: e.g. <a href=""#"" data-bs-toggle=""modal"" data-bs-target=""#privacyModal"">Privacy</a> and <a href=""#"" data-bs-toggle=""modal"" data-bs-target=""#cookieModal"">Cookies / Cookie settings</a>. All custom CSS goes in the single inline <style> tag in <head>; all custom JS goes in the single inline <script> tag before </body>." & vbCrLf & vbCrLf
-    
+    sb = sb & "- Footer MUST contain two buttons that open the modals: e.g. <button type=""button"" class=""btn btn-link p-0 align-baseline"" data-bs-toggle=""modal"" data-bs-target=""#privacyModal"">Privacy</button> and <button type=""button"" class=""btn btn-link p-0 align-baseline"" data-bs-toggle=""modal"" data-bs-target=""#cookieModal"">Cookies / Cookie settings</button> (never <a href=""#"">). All custom CSS goes in the single inline <style> tag in <head>; all custom JS goes in the single inline <script> tag before </body>." & vbCrLf & vbCrLf
+
     If Len(promptHistory) > 0 Then
         sb = sb & "PREVIOUS REQUESTS for this website (chronological, for context - the current request builds on these):" & vbCrLf
         sb = sb & promptHistory & vbCrLf
     End If
-    
+
     ' Single-file mode: always send the current index.html so the AI can
     ' improve upon it. Legacy style.css/script.js are ignored (single-file
     ' output is self-contained).
@@ -2931,14 +3217,14 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
         sb = sb & "--- Current index.html ---" & vbCrLf
         sb = sb & existingIndex & vbCrLf & vbCrLf
     End If
-    
+
     sb = sb & "USER REQUEST: " & userPrompt & vbCrLf & vbCrLf
     If Len(existingIndex) > 0 And HasIdMarkers(existingIndex) Then
         sb = sb & "BLOCK INVENTORY (block ID: content preview - use this to pick the RIGHT id):" & vbCrLf
         sb = sb & BuildBlockInventory(existingIndex) & vbCrLf
         sb = sb & "BLOCK UPDATE PROTOCOL (the current code above contains <!--ID:n-->...<!--/ID:n--> markers owned by the system):" & vbCrLf
         sb = sb & "- Change ONLY what the USER REQUEST asks. Leave all other blocks untouched." & vbCrLf
-        sb = sb & "- If the requested element already exists on the page (e.g. a gallery, a contact form), MODIFY that block instead of adding a duplicate." & vbCrLf
+        sb = sb & "- If the requested element already exists on the page (e.g. a gallery, a contact section), MODIFY that block instead of adding a duplicate." & vbCrLf
         sb = sb & "- PREFER partial blocks: return ONLY the changed blocks, each as its own fenced ```html block that starts with the echoed <!--ID:n--> marker and ends with the matching <!--/ID:n--> marker. Echo the numbers EXACTLY as received; never invent numbers. Short answers are more reliable than long ones." & vbCrLf
         sb = sb & "- Decide per block: change (return the block with new inner HTML), delete (return the block with empty inner HTML or the word DELETE), add (return a larger replacement of the parent block, or a new <!--ID:NEW-->...<!--/ID:NEW--> block with a placement anchor as its first line)." & vbCrLf
         sb = sb & "- Placement anchors for NEW blocks: <!--AFTER:n--> inserts after block n, <!--AFTER:0--> or <!--FIRST--> inserts as the first block in <body>, <!--INTO:n--> appends inside block n (e.g. a new card into a cards row), <!--LAST--> or no anchor appends before </body>. Example: <!--ID:NEW--> <!--AFTER:9--> <section>...</section> <!--/ID:NEW-->." & vbCrLf
@@ -2950,7 +3236,7 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
     Else
         sb = sb & "Now write the website. Your answer MUST be exactly one fenced ```html block containing the COMPLETE index.html from <!DOCTYPE html> to </html>. No text outside the code block."
     End If
-    
+
     buildAiPrompt = sb
 End Function
 
@@ -2978,7 +3264,7 @@ Function LlmHttpPost(url, apiKey, bodyStr)
     ' Wait up to 2 hours for the complete answer (slow reasoning models)
     xmlhttp.setTimeouts 28800000, 28800000, 28800000, 28800000
     xmlhttp.Send bodyStr
-    
+
     If Err.Number <> 0 Then
         LlmHttpPost = "ERROR: LLM request failed: " & Err.Description & " (URL: " & url & ")"
         Err.Clear
@@ -3076,7 +3362,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
     res.Add "reasoning", ""
     res.Add "tokens_in", 0
     res.Add "tokens_out", 0
-    
+
     Dim finalEndpoint, url
     finalEndpoint = endpoint
     If Right(finalEndpoint, 1) = "/" Then
@@ -3177,11 +3463,11 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
     End If
 
     url = finalEndpoint & "/v1/chat/completions"
-    
+
     Dim q, msgArrJson
     q = Chr(34)
     msgArrJson = "[{" & q & "role" & q & ":" & q & "user" & q & "," & q & "content" & q & ":" & q & EscapeJsonString(prompt) & q & "}]"
-    
+
     Dim resp
     resp = LlmHttpPost(url, apiKey, BuildLlmReqBody(model, msgArrJson, enableTools, params))
     If Left(resp, 6) = "ERROR:" Then
@@ -3191,7 +3477,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     Dim parsed, msg, content, reasoning, hasToolCalls
     Set parsed = ASPPY.JSON.Decode(resp)
     If Not IsObject(parsed) Then
@@ -3208,7 +3494,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     Set msg = parsed("choices")(0)("message")
     content = ""
     If msg.Exists("content") Then
@@ -3218,7 +3504,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
     If msg.Exists("reasoning_content") Then
         If Not IsNull(msg("reasoning_content")) Then reasoning = msg("reasoning_content")
     End If
-    
+
     hasToolCalls = False
     If msg.Exists("tool_calls") Then
         If Not IsNull(msg("tool_calls")) Then
@@ -3229,31 +3515,31 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
             Next
         End If
     End If
-    
+
     ' One follow-up round when the model wants tools
     If hasToolCalls Then
         Dim oldArr, n, i, tcCount, tc
         oldArr = ASPPY.JSON.Decode(msgArrJson)
         n = UBound(oldArr)
-        
+
         tcCount = 0
         For Each tc In msg("tool_calls")
             tcCount = tcCount + 1
         Next
-        
+
         Dim newArr()
         ReDim newArr(n + 1 + tcCount)
         For i = 0 To n
             Set newArr(i) = oldArr(i)
         Next
-        
+
         Dim asstMsg
         Set asstMsg = Server.CreateObject("Scripting.Dictionary")
         asstMsg.Add "role", "assistant"
         asstMsg.Add "content", content
         asstMsg.Add "tool_calls", msg("tool_calls")
         Set newArr(n + 1) = asstMsg
-        
+
         Dim k, tcId, tcName, tcArgs, execResult, toolMsg
         k = n + 2
         For Each tc In msg("tool_calls")
@@ -3262,7 +3548,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
             tcArgs = tc("function")("arguments")
             execResult = ExecuteWikipediaTool(tcName, tcArgs)
             reasoning = reasoning & vbCrLf & "[Tool: " & tcName & " " & Left(tcArgs, 150) & "]"
-            
+
             Set toolMsg = Server.CreateObject("Scripting.Dictionary")
             toolMsg.Add "role", "tool"
             toolMsg.Add "tool_call_id", tcId
@@ -3270,7 +3556,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
             Set newArr(k) = toolMsg
             k = k + 1
         Next
-        
+
         ' Add an explicit instruction so the model writes the files instead of planning further
         ReDim Preserve newArr(k)
         Dim goMsg
@@ -3278,7 +3564,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
         goMsg.Add "role", "user"
         goMsg.Add "content", "You now have all the information you need. Write the complete website immediately. Your answer must be exactly one fenced ```html block containing the COMPLETE single-file index.html. No plan, no explanation."
         Set newArr(k) = goMsg
-        
+
         ' Follow-up: no tools this time, force the final answer
         resp = LlmHttpPost(url, apiKey, BuildLlmReqBody(model, ASPPY.JSON.Encode(newArr), False, params))
         If Left(resp, 6) = "ERROR:" Then
@@ -3288,7 +3574,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
             On Error Goto 0
             Exit Function
         End If
-        
+
         Set parsed = ASPPY.JSON.Decode(resp)
         If IsObject(parsed) Then
             If parsed.Exists("choices") Then
@@ -3307,7 +3593,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
             End If
         End If
     End If
-    
+
     ' Token usage (OpenAI-compatible: usage.prompt_tokens / usage.completion_tokens)
     If IsObject(parsed) Then
         If parsed.Exists("usage") Then
@@ -3321,7 +3607,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
             End If
         End If
     End If
-    
+
     ' Truncated by the output token limit? Fail clearly instead of writing half a website.
     Dim simpleFinish
     simpleFinish = ""
@@ -3339,12 +3625,12 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     ' Fallback: reasoning as the answer (Gemma puts output there)
     If Len(content) = 0 And Len(reasoning) > 0 Then
         content = reasoning
     End If
-    
+
     If Len(content) = 0 Then
         res.Add "type", "error"
         res.Add "error", "Empty response from LLM (no content, no reasoning)."
@@ -3352,7 +3638,7 @@ Function CallLLMSimple(endpoint, model, apiKey, prompt, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     res.Add "type", "final"
     res.Add "content", content
     res("reasoning") = reasoning
@@ -3371,14 +3657,14 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
     Dim res
     Set res = Server.CreateObject("Scripting.Dictionary")
     res.Add "reasoning", ""
-    
+
     Dim finalEndpoint, url
     finalEndpoint = endpoint
     If Right(finalEndpoint, 1) = "/" Then
         finalEndpoint = Left(finalEndpoint, Len(finalEndpoint) - 1)
     End If
     url = finalEndpoint & "/v1/chat/completions"
-    
+
     ' Build request body (messages is already a JSON array string)
     Dim sb
     sb = "{""model"": """ & model & """, ""stream"": false, ""messages"": " & msgArrJson
@@ -3394,7 +3680,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
         sb = sb & ", ""max_tokens"": -1"
     End If
     sb = sb & "}"
-    
+
     Dim xmlhttp
     Set xmlhttp = Server.CreateObject("MSXML2.ServerXMLHTTP")
     xmlhttp.Open "POST", url, False
@@ -3404,7 +3690,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
     End If
     xmlhttp.setTimeouts 300000, 300000, 300000, 300000
     xmlhttp.Send sb
-    
+
     If Err.Number <> 0 Then
         res.Add "type", "error"
         res.Add "error", "LLM request failed: " & Err.Description & " (URL: " & url & ")"
@@ -3420,7 +3706,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     Dim resp, parsed, choice, msg, finishReason
     resp = xmlhttp.responseText
     Set parsed = ASPPY.JSON.Decode(resp)
@@ -3438,14 +3724,14 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     Set choice = parsed("choices")(0)
     Set msg = choice("message")
     finishReason = ""
     If choice.Exists("finish_reason") Then
         If Not IsNull(choice("finish_reason")) Then finishReason = choice("finish_reason")
     End If
-    
+
     Dim content, reasoning, hasToolCalls
     content = ""
     If msg.Exists("content") Then
@@ -3456,36 +3742,36 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
         If Not IsNull(msg("reasoning_content")) Then reasoning = msg("reasoning_content")
     End If
     res("reasoning") = reasoning
-    
+
     hasToolCalls = False
     If msg.Exists("tool_calls") Then
         If Not IsNull(msg("tool_calls")) Then hasToolCalls = True
     End If
-    
+
     ' --- Tool calls: execute and append results to conversation state ---
     If hasToolCalls Then
         Dim oldArr, n, i, tcCount, tc
         oldArr = ASPPY.JSON.Decode(msgArrJson)
         n = UBound(oldArr)
-        
+
         tcCount = 0
         For Each tc In msg("tool_calls")
             tcCount = tcCount + 1
         Next
-        
+
         Dim newArr()
         ReDim newArr(n + 1 + tcCount)
         For i = 0 To n
             Set newArr(i) = oldArr(i)
         Next
-        
+
         Dim asstMsg
         Set asstMsg = Server.CreateObject("Scripting.Dictionary")
         asstMsg.Add "role", "assistant"
         asstMsg.Add "content", content
         asstMsg.Add "tool_calls", msg("tool_calls")
         Set newArr(n + 1) = asstMsg
-        
+
         Dim k, tcId, tcName, tcArgs, execResult, toolMsg, toolNotes
         toolNotes = ""
         k = n + 2
@@ -3495,7 +3781,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
             tcArgs = tc("function")("arguments")
             execResult = ExecuteWikipediaTool(tcName, tcArgs)
             toolNotes = toolNotes & "[Tool: " & tcName & " " & Left(tcArgs, 150) & "]" & vbCrLf
-            
+
             Set toolMsg = Server.CreateObject("Scripting.Dictionary")
             toolMsg.Add "role", "tool"
             toolMsg.Add "tool_call_id", tcId
@@ -3503,7 +3789,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
             Set newArr(k) = toolMsg
             k = k + 1
         Next
-        
+
         res.Add "type", "continue"
         res("reasoning") = reasoning & vbCrLf & toolNotes
         res.Add "state", ASPPY.JSON.Encode(newArr)
@@ -3511,7 +3797,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     ' --- Final content ---
     If Len(content) > 0 Then
         res.Add "type", "final"
@@ -3520,7 +3806,7 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
         On Error Goto 0
         Exit Function
     End If
-    
+
     ' --- Reasoning only ---
     If Len(reasoning) > 0 Then
         ' If reasoning already contains the single-file block, treat it as final output
@@ -3539,43 +3825,43 @@ Function CallLLMRound(endpoint, model, apiKey, msgArrJson, enableTools, params)
             On Error Goto 0
             Exit Function
         End If
-        
+
         ' Append (trimmed) reasoning + forceful continue instruction
         Dim oldArr2, n2, i2
         oldArr2 = ASPPY.JSON.Decode(msgArrJson)
         n2 = UBound(oldArr2)
-        
+
         Dim newArr2()
         ReDim newArr2(n2 + 2)
         For i2 = 0 To n2
             Set newArr2(i2) = oldArr2(i2)
         Next
-        
+
         Dim trimmedReasoning
         trimmedReasoning = reasoning
         If Len(trimmedReasoning) > 3000 Then
             trimmedReasoning = "..." & Right(trimmedReasoning, 3000)
         End If
-        
+
         Dim thinkMsg
         Set thinkMsg = Server.CreateObject("Scripting.Dictionary")
         thinkMsg.Add "role", "assistant"
         thinkMsg.Add "content", trimmedReasoning
         Set newArr2(n2 + 1) = thinkMsg
-        
+
         Dim contMsg
         Set contMsg = Server.CreateObject("Scripting.Dictionary")
         contMsg.Add "role", "user"
         contMsg.Add "content", "Do NOT think or plan any further. Write the final answer immediately: exactly one fenced ```html block with the COMPLETE single-file index.html."
         Set newArr2(n2 + 2) = contMsg
-        
+
         res.Add "type", "continue"
         res.Add "state", ASPPY.JSON.Encode(newArr2)
         Set CallLLMRound = res
         On Error Goto 0
         Exit Function
     End If
-    
+
     res.Add "type", "error"
     res.Add "error", "Empty response from LLM (no content, no reasoning, no tool calls). finish_reason=" & finishReason
     Set CallLLMRound = res
@@ -3585,11 +3871,11 @@ End Function
 Function buildChatCompletionRequest(model, messagesJson, toolsDef, params)
     Dim sb
     sb = "{""model"": """ & model & """, ""stream"": false, ""messages"": " & messagesJson
-    
+
     If Not IsNull(toolsDef) Then
         sb = sb & ", ""tools"": " & toolsDef
     End If
-    
+
     If Len(params) > 0 Then
         sb = sb & ", " & params
         ' Add unlimited tokens if params do not specify max_tokens
@@ -3599,7 +3885,7 @@ Function buildChatCompletionRequest(model, messagesJson, toolsDef, params)
     Else
         sb = sb & ", ""max_tokens"": -1"
     End If
-    
+
     sb = sb & "}"
     buildChatCompletionRequest = sb
 End Function
@@ -3610,16 +3896,16 @@ Function buildToolResultRequest(model, userPrompt, assistantMsg, toolCallId, too
     Dim msgs, tcContent, tcObj, funcObj, outObj
     Set outObj = Server.CreateObject("Scripting.Dictionary")
     outObj.Add "model", model
-    
+
     Set msgs = Server.CreateObject("Scripting.Dictionary")
-    
+
     ' Message 0: user prompt
     Dim userMsg
     Set userMsg = Server.CreateObject("Scripting.Dictionary")
     userMsg.Add "role", "user"
     userMsg.Add "content", userPrompt
     msgs.Add 0, userMsg
-    
+
     ' Message 1: assistant with tool call
     tcContent = assistantMsg("content")
     If IsNull(tcContent) Or IsEmpty(tcContent) Then tcContent = "" End If
@@ -3627,7 +3913,7 @@ Function buildToolResultRequest(model, userPrompt, assistantMsg, toolCallId, too
     Set asstMsg = Server.CreateObject("Scripting.Dictionary")
     asstMsg.Add "role", "assistant"
     asstMsg.Add "content", tcContent
-    
+
     Dim tcArr, tcItem
     Set tcArr = Server.CreateObject("Scripting.Dictionary")
     Set tcItem = Server.CreateObject("Scripting.Dictionary")
@@ -3640,7 +3926,7 @@ Function buildToolResultRequest(model, userPrompt, assistantMsg, toolCallId, too
     tcArr.Add 0, tcItem
     asstMsg.Add "tool_calls", tcArr
     msgs.Add 1, asstMsg
-    
+
     ' Message 2: tool result
     Dim toolMsg
     Set toolMsg = Server.CreateObject("Scripting.Dictionary")
@@ -3648,10 +3934,10 @@ Function buildToolResultRequest(model, userPrompt, assistantMsg, toolCallId, too
     toolMsg.Add "tool_call_id", toolCallId
     toolMsg.Add "content", toolResult
     msgs.Add 2, toolMsg
-    
+
     outObj.Add "messages", msgs
     outObj.Add "stream", False
-    
+
     If Not IsNull(toolsDef) Then
         outObj.Add "tools", ASPPY.JSON.Decode(toolsDef)
     End If
@@ -3665,7 +3951,7 @@ Function buildToolResultRequest(model, userPrompt, assistantMsg, toolCallId, too
             Next
         End If
     End If
-    
+
     buildToolResultRequest = ASPPY.JSON.Encode(outObj)
     On Error Goto 0
 End Function
@@ -3700,7 +3986,7 @@ Function ExecuteWikipediaTool(name, argsJson)
         On Error Goto 0
         Exit Function
     End If
-    
+
     If name = "search_wikipedia" Then
         If Not parsed.Exists("query") Then
             ExecuteWikipediaTool = """Error: missing query parameter"""
@@ -3720,7 +4006,7 @@ Function ExecuteWikipediaTool(name, argsJson)
     Else
         ExecuteWikipediaTool = """Error: unknown tool: " & EscapeJsonString(name) & """"
     End If
-    
+
     On Error Goto 0
 End Function
 
@@ -3730,18 +4016,18 @@ Function WikipediaSearch(query)
     Dim urlEnc
     urlEnc = Server.URLEncode(query)
     url = "https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=" & urlEnc & "&format=json&srlimit=5"
-    
+
     Set xmlhttp = Server.CreateObject("MSXML2.ServerXMLHTTP")
     xmlhttp.Open "GET", url, False
     xmlhttp.setRequestHeader "User-Agent", "ASPPY_AI_Builder/1.0"
     xmlhttp.Send
-    
+
     If Err.Number <> 0 Or xmlhttp.Status <> 200 Then
         WikipediaSearch = """Error: Wikipedia API unavailable"""
         On Error Goto 0
         Exit Function
     End If
-    
+
     resp = xmlhttp.responseText
     Set parsed = ASPPY.JSON.Decode(resp)
     If IsObject(parsed) Then
@@ -3760,7 +4046,7 @@ Function WikipediaSearch(query)
             End If
         End If
     End If
-    
+
     WikipediaSearch = """No results found"""
     On Error Goto 0
 End Function
@@ -3771,18 +4057,18 @@ Function WikipediaGetPage(title)
     Dim urlEnc
     urlEnc = Server.URLEncode(title)
     url = "https://en.wikipedia.org/w/api.php?action=query&prop=extracts&exintro=1&explaintext=1&titles=" & urlEnc & "&format=json"
-    
+
     Set xmlhttp = Server.CreateObject("MSXML2.ServerXMLHTTP")
     xmlhttp.Open "GET", url, False
     xmlhttp.setRequestHeader "User-Agent", "ASPPY_AI_Builder/1.0"
     xmlhttp.Send
-    
+
     If Err.Number <> 0 Or xmlhttp.Status <> 200 Then
         WikipediaGetPage = """Error: Wikipedia API unavailable"""
         On Error Goto 0
         Exit Function
     End If
-    
+
     resp = xmlhttp.responseText
     Set parsed = ASPPY.JSON.Decode(resp)
     If IsObject(parsed) Then
@@ -3807,7 +4093,7 @@ Function WikipediaGetPage(title)
             End If
         End If
     End If
-    
+
     WikipediaGetPage = """Page not found"""
     On Error Goto 0
 End Function
@@ -3832,7 +4118,7 @@ End Function
 
 Function escapeAppendToolResult(messagesJson, assistantMsg, toolCallId, toolName, toolResult)
     On Error Resume Next
-    
+
     ' Manually build the extended messages JSON array
     ' This avoids complex JSON manipulation in VBScript
     Dim sb, tcContent
@@ -3840,15 +4126,15 @@ Function escapeAppendToolResult(messagesJson, assistantMsg, toolCallId, toolName
     If IsNull(tcContent) Or IsEmpty(tcContent) Then
         tcContent = ""
     End If
-    
+
     ' Remove the closing "]" from messagesJson, add assistant message, tool result, and close
     sb = messagesJson
-    
+
     ' Append the assistant message with tool_calls
     sb = sb & ",{""role"": ""assistant"", ""content"": """ & EscapeJsonString(tcContent) & """, ""tool_calls"": ["
     sb = sb & "{""id"": """ & EscapeJsonString(toolCallId) & """, ""type"": ""function"", ""function"": {""name"": """ & EscapeJsonString(toolName) & """, ""arguments"": ""{}""}}"
     sb = sb & "]}]"
-    
+
     ' Now append the tool result message
     ' We need to re-wrap: messagesJson had the tool message, now add the tool response
     ' Rebuild properly:
@@ -3859,7 +4145,7 @@ Function escapeAppendToolResult(messagesJson, assistantMsg, toolCallId, toolName
     If pos2 > 0 Then
         sb = Left(sb, pos2 - 1) & ",{""role"": ""tool"", ""tool_call_id"": """ & EscapeJsonString(toolCallId) & """, ""content"": " & toolResult & "}]}]"
     End If
-    
+
     escapeAppendToolResult = sb
     On Error Goto 0
 End Function
@@ -3954,21 +4240,21 @@ End Function
 
 Function ParseAIResponse(responseText)
     On Error Resume Next
-    
+
     Dim files, idx, i, tagStart, tagEnd, tagContent, nameStart, nameEnd, fileName, fileContent, fileEntry
     Set files = Server.CreateObject("Scripting.Dictionary")
     idx = 0
-    
+
     ' Find all <file name="...">...</file> blocks
     i = 1
     Do While i <= Len(responseText)
         tagStart = InStr(i, responseText, "<file name=", 1)
         If tagStart = 0 Then Exit Do
-        
+
         ' Find end of opening tag
         tagEnd = InStr(tagStart, responseText, ">", 1)
         If tagEnd = 0 Then Exit Do
-        
+
         ' Extract name attribute
         Dim tagStr
         tagStr = Mid(responseText, tagStart, tagEnd - tagStart + 1)
@@ -3983,37 +4269,37 @@ Function ParseAIResponse(responseText)
                 ' Continue loop
             Else
                 fileName = Mid(tagStr, nameStart + 1, nameEnd - nameStart - 1)
-                
+
                 ' Find closing tag
                 Dim closeTag
                 closeTag = "</file>"
                 Dim closeStart
                 closeStart = InStr(tagEnd + 1, responseText, closeTag, 1)
                 If closeStart = 0 Then Exit Do
-                
+
                 fileContent = Mid(responseText, tagEnd + 1, closeStart - tagEnd - 1)
-                
+
                 ' Trim whitespace
                 fileContent = Trim(fileContent)
-                
+
                 Set fileEntry = Server.CreateObject("Scripting.Dictionary")
                 fileEntry.Add "name", fileName
                 fileEntry.Add "content", fileContent
-                
+
                 files.Add idx, fileEntry
                 idx = idx + 1
-                
+
                 i = closeStart + Len(closeTag)
             End If
         End If
     Loop
-    
+
     If idx = 0 Then
         Set ParseAIResponse = Null
     Else
         Set ParseAIResponse = files
     End If
-    
+
     On Error Goto 0
 End Function
 
@@ -4033,25 +4319,25 @@ End Function
 ' Returns Null when none found, otherwise a Dictionary of {file, section, content}.
 Function ParseAIPatches(responseText)
     On Error Resume Next
-    
+
     Dim patches, idx, i, tagStart, tagEnd, tagStr, closeStart, entry, pFile, pSection
     Set patches = Server.CreateObject("Scripting.Dictionary")
     idx = 0
-    
+
     i = 1
     Do While i <= Len(responseText)
         tagStart = InStr(i, responseText, "<patch ", 1)
         If tagStart = 0 Then Exit Do
         tagEnd = InStr(tagStart, responseText, ">", 1)
         If tagEnd = 0 Then Exit Do
-        
+
         tagStr = Mid(responseText, tagStart, tagEnd - tagStart + 1)
         pFile = ExtractTagAttr(tagStr, "file")
         pSection = ExtractTagAttr(tagStr, "section")
-        
+
         closeStart = InStr(tagEnd + 1, responseText, "</patch>", 1)
         If closeStart = 0 Then Exit Do
-        
+
         If Len(pFile) > 0 And Len(pSection) > 0 Then
             Set entry = Server.CreateObject("Scripting.Dictionary")
             entry.Add "file", pFile
@@ -4062,16 +4348,16 @@ Function ParseAIPatches(responseText)
             patches.Add idx, entry
             idx = idx + 1
         End If
-        
+
         i = closeStart + Len("</patch>")
     Loop
-    
+
     If idx = 0 Then
         Set ParseAIPatches = Null
     Else
         Set ParseAIPatches = patches
     End If
-    
+
     On Error Goto 0
 End Function
 
@@ -4202,21 +4488,21 @@ End Function
 Function ApplySectionPatch(content, fileName, sectionName, patchContent, beforeName, afterName)
     Dim sPos, ePos, repStart, repEnd, newBlock, lname, insPos, refPos
     newBlock = EnsureSectionMarkers(fileName, sectionName, patchContent)
-    
+
     sPos = FindMarkerPos(content, "SECTION:" & sectionName)
     ePos = FindMarkerPos(content, "/SECTION:" & sectionName)
-    
+
     If sPos > 0 And ePos > sPos Then
         repStart = MarkerCommentStart(content, sPos)
         repEnd = MarkerCommentEnd(content, ePos, Len("/SECTION:" & sectionName))
         ApplySectionPatch = Left(content, repStart - 1) & Trim(newBlock) & Mid(content, repEnd + 1)
         Exit Function
     End If
-    
+
     ' Section not found: insert as a new section
     lname = LCase(fileName)
     insPos = 0
-    
+
     ' 1. Explicit anchor: after an existing section
     If Len(afterName) > 0 Then
         refPos = FindMarkerPos(content, "/SECTION:" & afterName)
@@ -4226,13 +4512,13 @@ Function ApplySectionPatch(content, fileName, sectionName, patchContent, beforeN
             Exit Function
         End If
     End If
-    
+
     ' 2. Explicit anchor: before an existing section
     If Len(beforeName) > 0 Then
         refPos = FindMarkerPos(content, "SECTION:" & beforeName)
         If refPos > 0 Then insPos = MarkerCommentStart(content, refPos)
     End If
-    
+
     ' 3. Default for HTML: just above the footer
     If insPos = 0 And (Right(lname, 5) = ".html" Or Right(lname, 4) = ".htm") Then
         refPos = FindMarkerPos(content, "SECTION:footer")
@@ -4274,7 +4560,7 @@ Function ApplySectionPatch(content, fileName, sectionName, patchContent, beforeN
             If refPos > 0 Then insPos = refPos
         End If
     End If
-    
+
     If insPos > 0 Then
         ApplySectionPatch = Left(content, insPos - 1) & newBlock & Mid(content, insPos)
         Exit Function
@@ -4417,7 +4703,7 @@ End Function
 Function AutoInjectSectionMarkers(html)
     Dim s, pHeadOpen, pHeadClose
     s = html
-    
+
     ' Wrap the <head> contents
     pHeadOpen = FindOpeningTag(s, "head", 1)
     If pHeadOpen > 0 Then
@@ -4427,7 +4713,7 @@ Function AutoInjectSectionMarkers(html)
             s = Left(s, pHeadOpen) & vbCrLf & "<!-- SECTION:head -->" & Mid(s, pHeadOpen + 1, pHeadClose - pHeadOpen - 1) & "<!-- /SECTION:head -->" & vbCrLf & Mid(s, pHeadClose)
         End If
     End If
-    
+
     ' Wrap sequential blocks inside <body>
     Dim tags, cursor, bodyOpen, bodyClose, bestPos, bestTag, ti, p, secCount
     tags = Array("nav", "header", "section", "article", "aside", "footer")
@@ -4438,11 +4724,11 @@ Function AutoInjectSectionMarkers(html)
     End If
     cursor = InStr(bodyOpen, s, ">", 0) + 1
     secCount = 0
-    
+
     Do While True
         bodyClose = InStr(1, s, "</body>", 1)
         If bodyClose = 0 Then bodyClose = Len(s) + 1
-        
+
         ' The earliest next block tag from the cursor
         bestPos = 0
         bestTag = ""
@@ -4456,7 +4742,7 @@ Function AutoInjectSectionMarkers(html)
             End If
         Next
         If bestPos = 0 Then Exit Do
-        
+
         Dim closePos, nm, blockEnd, startMk, endMk
         closePos = FindMatchingClose(s, bestTag, bestPos)
         If closePos = 0 Then
@@ -4472,7 +4758,7 @@ Function AutoInjectSectionMarkers(html)
             cursor = blockEnd + Len(startMk) + Len(endMk)
         End If
     Loop
-    
+
     AutoInjectSectionMarkers = s
 End Function
 
@@ -4482,7 +4768,7 @@ End Function
 Function FirstProjectImage(html, fso, projectDir)
     Dim p, q, imgDir, f, ext
     FirstProjectImage = ""
-    
+
     p = InStr(1, html, "src=""img/", 1)
     If p > 0 Then
         q = InStr(p + 5, html, """", 0)
@@ -4499,7 +4785,7 @@ Function FirstProjectImage(html, fso, projectDir)
             Exit Function
         End If
     End If
-    
+
     imgDir = projectDir & "img\"
     If fso.FolderExists(imgDir) Then
         For Each f In fso.GetFolder(imgDir).Files
@@ -4524,7 +4810,7 @@ Function InjectOpenGraphTags(html, projectName, publicUrl, siteUrl, imgRel)
         InjectOpenGraphTags = s
         Exit Function
     End If
-    
+
     ' Title and description come from the document itself
     title = projectName
     tPos = InStr(1, s, "<title", 1)
@@ -4533,7 +4819,7 @@ Function InjectOpenGraphTags(html, projectName, publicUrl, siteUrl, imgRel)
         tClose = InStr(tPos, s, "</title>", 1)
         If tEnd > 0 And tClose > tEnd Then title = Trim(Mid(s, tEnd + 1, tClose - tEnd - 1))
     End If
-    
+
     desc = ""
     tPos = InStr(1, s, "name=""description""", 1)
     If tPos > 0 Then
@@ -4543,10 +4829,10 @@ Function InjectOpenGraphTags(html, projectName, publicUrl, siteUrl, imgRel)
             desc = ExtractTagAttr(Mid(s, tagStart, tagEnd - tagStart + 1), "content")
         End If
     End If
-    
+
     imgUrl = ""
     If Len(imgRel) > 0 Then imgUrl = siteUrl & imgRel
-    
+
     ' Fix an existing og:image that uses a relative URL (previews break on those)
     tPos = InStr(1, s, "property=""og:image""", 1)
     If tPos > 0 Then
@@ -4567,7 +4853,7 @@ Function InjectOpenGraphTags(html, projectName, publicUrl, siteUrl, imgRel)
             End If
         End If
     End If
-    
+
     ' Add whatever is still missing
     block = ""
     If InStr(1, s, "property=""og:type""", 1) = 0 Then
@@ -4593,12 +4879,12 @@ Function InjectOpenGraphTags(html, projectName, publicUrl, siteUrl, imgRel)
             block = block & "    <meta name=""twitter:image"" content=""" & imgUrl & """>" & vbCrLf
         End If
     End If
-    
+
     If Len(block) > 0 Then
         headClose = InStr(1, s, "</head>", 1)
         s = Left(s, headClose - 1) & block & Mid(s, headClose)
     End If
-    
+
     InjectOpenGraphTags = s
 End Function
 
@@ -5847,33 +6133,54 @@ End Function
 
 Function HandleListImages()
     RequireAuth()
-    
+
     Dim projectId, folderName, projectDir, fso, imgDir
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     imgDir = projectDir & "img\"
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
-    
+
     ' URL prefix for displaying thumbnails in the app (random folder, no username)
     Dim prefix
     prefix = GetProjectUrlPrefix(folderName) & "img/"
-    
+
     Dim images, idx, file, ext
     Set images = Server.CreateObject("Scripting.Dictionary")
     idx = 0
-    
+
+    ' The AI analysis of every photo (alt text + description), when available
+    Dim analysis
+    Set analysis = LoadImageAnalysis(projectId)
+
+    ' The photo picked as hero background (base name, lower case)
+    Dim heroBase
+    heroBase = GetProjectHeroImage(projectId)
+
+    ' Photos that were edited (rotate / effect) keep their original in img\_originals\
+    Dim origDir, origMap, of2, origFld
+    origDir = imgDir & "_originals\"
+    Set origMap = Server.CreateObject("Scripting.Dictionary")
+    If fso.FolderExists(origDir) Then
+        Set origFld = fso.GetFolder(origDir)
+        For Each of2 In origFld.Files
+            If IsImageExt(fso.GetExtensionName(of2.Name)) Then
+                If Not origMap.Exists(LCase(fso.GetBaseName(of2.Name))) Then origMap.Add LCase(fso.GetBaseName(of2.Name)), of2.Name
+            End If
+        Next
+    End If
+
     If fso.FolderExists(imgDir) Then
         Dim folder
         Set folder = fso.GetFolder(imgDir)
@@ -5885,55 +6192,970 @@ Function HandleListImages()
                 imgData.Add "filename", file.Name
                 imgData.Add "url", prefix & file.Name
                 imgData.Add "size", file.Size
+                Dim altT, descT
+                altT = ""
+                descT = ""
+                If analysis.Exists(FileBaseName(file.Name)) Then
+                    altT = analysis(FileBaseName(file.Name))("alt")
+                    descT = analysis(FileBaseName(file.Name))("description")
+                End If
+                imgData.Add "alt", altT
+                imgData.Add "description", descT
+                imgData.Add "analyzed", (Len(descT) > 0)
+                imgData.Add "is_hero", (Len(heroBase) > 0 And LCase(FileBaseName(file.Name)) = heroBase)
+                ' Edit state (rotate / black & white / sepia)
+                Dim oKey, eSet
+                oKey = LCase(fso.GetBaseName(file.Name))
+                If origMap.Exists(oKey) Then
+                    eSet = ReadImageEditSettings(fso, origDir, fso.GetBaseName(origMap(oKey)))
+                    imgData.Add "has_original", True
+                    imgData.Add "original_url", prefix & "_originals/" & origMap(oKey)
+                    imgData.Add "edit_rotation", eSet(0)
+                    imgData.Add "edit_effect", eSet(1)
+                Else
+                    imgData.Add "has_original", False
+                    imgData.Add "original_url", ""
+                    imgData.Add "edit_rotation", 0
+                    imgData.Add "edit_effect", "none"
+                End If
+                ' Changes when the photo is edited, so thumbnails are not served from cache
+                imgData.Add "v", CStr(file.Size)
                 images.Add idx, imgData
                 idx = idx + 1
             End If
         Next
     End If
-    
+
     Response.Write JsonOk(images)
+End Function
+
+' Base name (lower case) of the photo picked as hero background, or ""
+Function GetProjectHeroImage(projectId)
+    Dim conn, rs
+    GetProjectHeroImage = ""
+    On Error Resume Next
+    Set conn = OpenDB()
+    Set rs = conn.Execute("SELECT hero_image FROM projects WHERE id=" & CLng(projectId))
+    If Err.Number = 0 Then
+        If Not rs.EOF Then
+            If Not IsNull(rs("hero_image").Value) Then GetProjectHeroImage = LCase(CStr(rs("hero_image").Value))
+        End If
+        rs.Close
+    End If
+    Err.Clear
+    conn.Close
+    On Error Goto 0
+End Function
+
+' Find the relative path (img/...) of the hero photo in the image list.
+' Matches on the base name, so it survives an edit that changes the extension.
+Function ResolveHeroImageUrl(imgUrls, heroBase)
+    Dim lines, i, ln
+    ResolveHeroImageUrl = ""
+    If Len(heroBase) = 0 Or Len(imgUrls) = 0 Then Exit Function
+    lines = Split(imgUrls, vbCrLf)
+    For i = 0 To UBound(lines)
+        ln = Trim(lines(i))
+        If Len(ln) > 0 Then
+            If LCase(FileBaseName(ln)) = heroBase Then
+                ResolveHeroImageUrl = ln
+                Exit Function
+            End If
+        End If
+    Next
+End Function
+
+' Pick (or clear) the photo that is used as hero background.
+' Body: { project_id, filename, hero: true|false }
+Function HandleSetHeroImage()
+    RequireAuth()
+
+    Dim body, projectId, filename, makeHero, folderName, fso, conn, heroVal, hv
+    Set body = ParseJsonBody()
+    If IsNull(body) Then
+        Response.Write JsonError("Invalid JSON body", 400)
+        Exit Function
+    End If
+
+    projectId = ""
+    filename = ""
+    If body.Exists("project_id") Then projectId = CStr(body("project_id"))
+    If body.Exists("filename") Then filename = CStr(body("filename"))
+    makeHero = True
+    If body.Exists("hero") Then
+        hv = LCase(CStr(body("hero")))
+        If hv = "0" Or hv = "false" Then makeHero = False
+    End If
+
+    If Len(projectId) = 0 Or Not IsNumeric(projectId) Or Len(filename) = 0 Then
+        Response.Write JsonError("project_id and filename required", 400)
+        Exit Function
+    End If
+    If ContainsPathTraversal(filename) Then
+        Response.Write JsonError("Invalid filename", 400)
+        Exit Function
+    End If
+
+    folderName = GetOwnedProjectFolder(projectId)
+    If IsNull(folderName) Then
+        Response.Write JsonError("Project not found", 404)
+        Exit Function
+    End If
+
+    Set fso = Server.CreateObject("Scripting.FileSystemObject")
+    If makeHero And Not fso.FileExists(GetProjectDir(folderName) & "img\" & filename) Then
+        Response.Write JsonError("Image not found", 404)
+        Exit Function
+    End If
+
+    heroVal = ""
+    If makeHero Then heroVal = LCase(FileBaseName(filename))
+
+    Set conn = OpenDB()
+    EnsureMigrations conn
+    If makeHero Then
+        conn.Execute "UPDATE projects SET hero_image=" & SqlEscape(heroVal) & ", updated_at=datetime('now') WHERE id=" & CLng(projectId)
+    Else
+        ' Only clear it when this photo is the current hero
+        conn.Execute "UPDATE projects SET hero_image='', updated_at=datetime('now') WHERE id=" & CLng(projectId) & " AND hero_image=" & SqlEscape(LCase(FileBaseName(filename)))
+    End If
+    conn.Close
+
+    Dim result
+    Set result = Server.CreateObject("Scripting.Dictionary")
+    result.Add "filename", filename
+    result.Add "is_hero", makeHero
+    Response.Write JsonOk(result)
 End Function
 
 Function HandleDeleteImage()
     RequireAuth()
-    
+
     Dim body, projectId, filename, folderName, projectDir, fso, imgPath
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = body("project_id")
     filename = body("filename")
-    
+
     If Len(projectId) = 0 Or Len(filename) = 0 Then
         Response.Write JsonError("project_id and filename required", 400)
         Exit Function
     End If
-    
+
     If ContainsPathTraversal(filename) Then
         Response.Write JsonError("Invalid filename", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     imgPath = projectDir & "img\" & filename
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
     If fso.FileExists(imgPath) Then
         fso.DeleteFile imgPath, True
+        ' Drop the AI analysis of the deleted photo
+        On Error Resume Next
+        Dim aconn
+        Set aconn = OpenDB()
+        aconn.Execute "DELETE FROM image_analysis WHERE project_id=" & CLng(projectId) & " AND filename=" & SqlEscape(FileBaseName(filename))
+        aconn.Close
+        ' Drop the kept original of an edited photo
+        Dim delOrigDir, delOrig
+        delOrigDir = projectDir & "img\_originals\"
+        delOrig = FindOriginalImage(fso, delOrigDir, fso.GetBaseName(filename))
+        If Len(delOrig) > 0 Then fso.DeleteFile delOrigDir & delOrig, True
+        If fso.FileExists(delOrigDir & fso.GetBaseName(filename) & ".edit.txt") Then fso.DeleteFile delOrigDir & fso.GetBaseName(filename) & ".edit.txt", True
+        Err.Clear
+        On Error Goto 0
         Response.Write JsonOk("Image deleted")
     Else
         Response.Write JsonError("Image not found", 404)
     End If
 End Function
+
+' =================== IMAGE ANALYSIS (AI VISION) ===================
+' The uploaded photos are shown to a vision capable model BEFORE the website
+' is built. The model describes every photo and proposes a short alt text.
+' The result is stored per project and injected in the website prompt, so
+' the builder knows what every photo shows and can place it correctly.
+
+' File name without folders and extension
+Function FileBaseName(fileName)
+    Dim s, p
+    s = CStr(fileName)
+    p = InStrRev(s, "/")
+    If p > 0 Then s = Mid(s, p + 1)
+    p = InStrRev(s, "\")
+    If p > 0 Then s = Mid(s, p + 1)
+    p = InStrRev(s, ".")
+    If p > 1 Then s = Left(s, p - 1)
+    FileBaseName = s
+End Function
+
+' Readable alt text derived from the file name. Used as a fallback when the
+' model cannot look at the photo itself.
+Function AltFromFileName(fileName)
+    Dim s, cleaned, p, prefix, firstCh
+    s = FileBaseName(fileName)
+    ' uploaded files are prefixed with a timestamp (2026-10-20T17-38-04_)
+    p = InStr(1, s, "_", 1)
+    If p > 5 And p <= 25 Then
+        prefix = Left(s, p - 1)
+        If InStr(1, prefix, "-", 1) > 0 And IsNumeric(Replace(Replace(prefix, "-", ""), "T", "")) Then
+            s = Mid(s, p + 1)
+        End If
+    End If
+    cleaned = Trim(Replace(Replace(s, "_", " "), "-", " "))
+    Do While InStr(1, cleaned, "  ", 1) > 0
+        cleaned = Replace(cleaned, "  ", " ")
+    Loop
+    If Len(cleaned) = 0 Then
+        AltFromFileName = "Photo"
+    Else
+        firstCh = Left(cleaned, 1)
+        AltFromFileName = UCase(firstCh) & Mid(cleaned, 2)
+    End If
+End Function
+
+' The photo name without the upload timestamp (what the AI sees and answers with)
+Function ImageDisplayName(fileName)
+    Dim s, p, prefix, ext, base
+    s = CStr(fileName)
+    ext = ""
+    p = InStrRev(s, ".")
+    If p > 0 Then ext = Mid(s, p)
+    base = FileBaseName(s)
+    p = InStr(1, base, "_", 1)
+    If p > 5 And p <= 25 Then
+        prefix = Left(base, p - 1)
+        If InStr(1, prefix, "-", 1) > 0 And IsNumeric(Replace(Replace(prefix, "-", ""), "T", "")) Then
+            base = Mid(base, p + 1)
+        End If
+    End If
+    ImageDisplayName = base & ext
+End Function
+
+' A short alt text derived from a description (when the model did not write one)
+Function ShortAltFromDescription(descText)
+    Dim s, i, ch, words, count, out
+    ShortAltFromDescription = ""
+    If IsNull(descText) Or IsEmpty(descText) Then Exit Function
+    s = Trim(CStr(descText))
+    If Len(s) = 0 Then Exit Function
+    s = Replace(s, vbCrLf, " ")
+    s = Replace(s, vbCr, " ")
+    s = Replace(s, vbLf, " ")
+    ' only the first sentence
+    For i = 1 To Len(s)
+        ch = Mid(s, i, 1)
+        If ch = "." Or ch = "!" Or ch = "?" Then
+            s = Trim(Left(s, i))
+            Exit For
+        End If
+    Next
+    s = Replace(s, "*", "")
+    s = Replace(s, """", "'")
+    s = Replace(s, "#", "")
+    s = Trim(s)
+    If Len(s) = 0 Then Exit Function
+    ' max 14 words
+    words = Split(s, " ")
+    count = 0
+    out = ""
+    For i = 0 To UBound(words)
+        If Len(words(i)) > 0 Then
+            count = count + 1
+            If count > 14 Then Exit For
+            If Len(out) > 0 Then out = out & " "
+            out = out & words(i)
+        End If
+    Next
+    ShortAltFromDescription = Trim(out)
+End Function
+
+' Find the uploaded photo that belongs to the file name the AI answered with.
+' Falls back to the order of the images when the name does not match.
+Function MatchImageFile(modelName, items, idx)
+    Dim keys, i, realName
+    MatchImageFile = ""
+    keys = items.Keys
+    If Len(modelName) > 0 Then
+        For i = 0 To UBound(keys)
+            realName = CStr(keys(i))
+            If LCase(realName) = LCase(modelName) Then
+                MatchImageFile = realName
+                Exit Function
+            End If
+        Next
+        For i = 0 To UBound(keys)
+            realName = CStr(keys(i))
+            If LCase(ImageDisplayName(realName)) = LCase(modelName) Then
+                MatchImageFile = realName
+                Exit Function
+            End If
+        Next
+    End If
+    ' The photos are attached in the same order as they are listed
+    If idx >= 0 And idx <= UBound(keys) Then
+        MatchImageFile = CStr(keys(idx))
+    End If
+End Function
+
+' The prompt for the vision model: the photos are listed with their name, so
+' the model can refer to them in the answer.
+Function BuildVisionPrompt(items)
+    Dim sb, keys, i, realName
+    sb = "You are looking at photos that will be used on a website." & vbCrLf & vbCrLf
+    sb = sb & "The photos are attached to this message in this order:" & vbCrLf
+    keys = items.Keys
+    For i = 0 To UBound(keys)
+        realName = CStr(keys(i))
+        sb = sb & (i + 1) & ") " & ImageDisplayName(realName) & vbCrLf
+    Next
+    sb = sb & vbCrLf
+    sb = sb & "For EVERY photo return one JSON object:" & vbCrLf
+    sb = sb & "- ""file"": the file name exactly as listed above" & vbCrLf
+    sb = sb & "- ""alt"": a short alt text (max 12 words) describing what is visible, for a visitor who cannot see the photo" & vbCrLf
+    sb = sb & "- ""description"": one sentence (max 30 words) with the subject, the colours, the mood and the setting" & vbCrLf
+    sb = sb & vbCrLf
+    sb = sb & "Answer with a JSON array only, in this exact format (nothing else):" & vbCrLf
+    sb = sb & "[{""file"": ""<file name>"", ""alt"": ""<short alt text>"", ""description"": ""<one sentence>""}]" & vbCrLf
+    sb = sb & "Rules: valid JSON only, no markdown, no commentary, one object per photo, in the same order as the photos."
+    BuildVisionPrompt = sb
+End Function
+
+' Parse the answer of the vision model into a Dictionary:
+' file name (without extension) -> Dictionary(alt, description)
+Function ParseVisionResult(text, items)
+    Dim res, jsonBlock, parsed, entries, entryCount, i, item, fileName, altT, descT, realName, isArr
+    Set res = Server.CreateObject("Scripting.Dictionary")
+
+    jsonBlock = ExtractJsonBlock(CStr(text))
+    If Len(jsonBlock) = 0 Then
+        Set ParseVisionResult = res
+        Exit Function
+    End If
+
+    On Error Resume Next
+    Set parsed = ASPPY.JSON.Decode(jsonBlock)
+    On Error Goto 0
+
+    isArr = False
+    On Error Resume Next
+    isArr = IsArray(parsed)
+    Err.Clear
+    On Error Goto 0
+
+    Set entries = Server.CreateObject("Scripting.Dictionary")
+    entryCount = 0
+    If isArr Then
+        Dim el
+        For Each el In parsed
+            entries.Add entryCount, el
+            entryCount = entryCount + 1
+        Next
+    ElseIf IsObject(parsed) Then
+        entries.Add 0, parsed
+        entryCount = 1
+    End If
+
+    For i = 0 To entryCount - 1
+        Set item = entries(i)
+        fileName = ""
+        altT = ""
+        descT = ""
+        On Error Resume Next
+        If item.Exists("file") Then fileName = CStr(item("file"))
+        If item.Exists("filename") Then fileName = CStr(item("filename"))
+        If item.Exists("image") Then fileName = CStr(item("image"))
+        If item.Exists("name") Then fileName = CStr(item("name"))
+        If item.Exists("alt") Then altT = Trim(CStr(item("alt")))
+        If item.Exists("alt_text") Then altT = Trim(CStr(item("alt_text")))
+        If item.Exists("altText") Then altT = Trim(CStr(item("altText")))
+        If item.Exists("caption") Then altT = Trim(CStr(item("caption")))
+        If item.Exists("description") Then descT = Trim(CStr(item("description")))
+        If item.Exists("desc") Then descT = Trim(CStr(item("desc")))
+        If item.Exists("summary") Then descT = Trim(CStr(item("summary")))
+        If item.Exists("text") Then descT = Trim(CStr(item("text")))
+        If item.Exists("details") Then
+            If Not IsObject(item("details")) Then descT = Trim(CStr(item("details")))
+        End If
+        Err.Clear
+        On Error Goto 0
+
+        ' Which photo does this answer belong to?
+        realName = MatchImageFile(fileName, items, i)
+        If Len(realName) > 0 Then
+            If Len(altT) = 0 Then altT = ShortAltFromDescription(descT)
+            If Len(altT) > 0 Or Len(descT) > 0 Then
+                Dim row
+                Set row = Server.CreateObject("Scripting.Dictionary")
+                row.Add "filename", FileBaseName(realName)
+                row.Add "alt", altT
+                row.Add "description", descT
+                If Not res.Exists(row("filename")) Then res.Add row("filename"), row
+            End If
+        End If
+    Next
+
+    Set ParseVisionResult = res
+End Function
+
+' Value of an attribute inside a single html tag (quotes are stripped)
+Function GetTagAttr(tagStr, attrName)
+    Dim i, ch, tok, inQ, qc, val, prefix
+    GetTagAttr = ""
+    tok = ""
+    inQ = False
+    qc = ""
+    prefix = LCase(attrName) & "="
+    For i = 1 To Len(tagStr)
+        ch = Mid(tagStr, i, 1)
+        If inQ Then
+            If ch = qc Then inQ = False
+            tok = tok & ch
+        Else
+            If ch = """" Or ch = "'" Then
+                inQ = True
+                qc = ch
+                tok = tok & ch
+            ElseIf ch = " " Or ch = vbTab Or ch = vbCr Or ch = vbLf Then
+                If LCase(Left(tok, Len(prefix))) = prefix Then
+                    val = Mid(tok, Len(prefix) + 1)
+                    If Len(val) >= 2 Then
+                        If (Left(val, 1) = """" And Right(val, 1) = """") Or (Left(val, 1) = "'" And Right(val, 1) = "'") Then
+                            val = Mid(val, 2, Len(val) - 2)
+                        End If
+                    End If
+                    GetTagAttr = val
+                    Exit Function
+                End If
+                tok = ""
+            Else
+                tok = tok & ch
+            End If
+        End If
+    Next
+    ' The tag may still carry its closing bracket: drop it before reading
+    If Right(tok, 1) = ">" Then tok = Left(tok, Len(tok) - 1)
+    If LCase(Left(tok, Len(prefix))) = prefix Then
+        val = Mid(tok, Len(prefix) + 1)
+        If Len(val) >= 2 Then
+            If (Left(val, 1) = """" And Right(val, 1) = """") Or (Left(val, 1) = "'" And Right(val, 1) = "'") Then
+                val = Mid(val, 2, Len(val) - 2)
+            End If
+        End If
+        GetTagAttr = val
+    End If
+End Function
+
+' Put an alt attribute on an img tag: an existing (empty) alt value is
+' replaced, otherwise the attribute is added.
+Function ApplyAltToTag(tag, newAlt)
+    Dim pos, q1, q2
+    ApplyAltToTag = tag
+    pos = InStr(1, LCase(tag), " alt=", 1)
+    If pos > 0 Then
+        Dim afterEq, qc
+        afterEq = pos + 5
+        qc = Mid(tag, afterEq, 1)
+        If qc = """" Or qc = "'" Then
+            q1 = afterEq + 1
+            q2 = InStr(q1, tag, qc, 1)
+            If q2 > 0 And q2 = q1 Then
+                ApplyAltToTag = Left(tag, q1 - 1) & newAlt & Mid(tag, q2)
+                Exit Function
+            End If
+        End If
+    End If
+    ApplyAltToTag = Replace(tag, "<img", "<img alt=""" & newAlt & """", 1, 1)
+End Function
+
+' Make sure every <img> that points to an uploaded photo has a short alt
+' attribute. The AI alt text is used when available, otherwise a readable
+' fallback is generated from the file name.
+Function EnsureImageAltAttributes(html, analysis)
+    Dim out, pos, tagStart, tagEnd, tag, srcVal, altVal, baseName, newAlt
+    out = ""
+    pos = 1
+    Do
+        tagStart = InStr(pos, html, "<img", 1)
+        If tagStart = 0 Then
+            out = out & Mid(html, pos)
+            Exit Do
+        End If
+        tagEnd = InStr(tagStart, html, ">", 1)
+        If tagEnd = 0 Then
+            out = out & Mid(html, pos)
+            Exit Do
+        End If
+        out = out & Mid(html, pos, tagStart - pos)
+        tag = Mid(html, tagStart, tagEnd - tagStart + 1)
+
+        srcVal = GetTagAttr(tag, "src")
+        altVal = GetTagAttr(tag, "alt")
+        If Len(srcVal) > 0 And Len(altVal) = 0 Then
+            If Left(LCase(srcVal), 4) = "img/" Then
+                baseName = FileBaseName(srcVal)
+                newAlt = ""
+                If Not IsNull(analysis) Then
+                    If analysis.Exists(baseName) Then
+                        newAlt = analysis(baseName)("alt")
+                    End If
+                End If
+                If Len(newAlt) = 0 Then newAlt = AltFromFileName(baseName)
+                newAlt = Replace(newAlt, """", "'")
+                If Len(newAlt) > 0 Then
+                    tag = ApplyAltToTag(tag, newAlt)
+                End If
+            End If
+        End If
+
+        out = out & tag
+        pos = tagEnd + 1
+    Loop
+    EnsureImageAltAttributes = out
+End Function
+
+' Load the stored photo analysis of a project.
+' Returns a Dictionary: file name -> Dictionary(alt, description)
+Function LoadImageAnalysis(projectId)
+    Dim conn, rs, res
+    Set res = Server.CreateObject("Scripting.Dictionary")
+    On Error Resume Next
+    Set conn = OpenDB()
+    Set rs = conn.Execute("SELECT filename, alt_text, description FROM image_analysis WHERE project_id=" & CLng(projectId))
+    Do While Not rs.EOF
+        Dim entry
+        Set entry = Server.CreateObject("Scripting.Dictionary")
+        entry.Add "alt", CStr(rs("alt_text").Value)
+        entry.Add "description", CStr(rs("description").Value)
+        If Not res.Exists(CStr(rs("filename").Value)) Then
+            res.Add CStr(rs("filename").Value), entry
+        End If
+        rs.MoveNext
+    Loop
+    rs.Close
+    conn.Close
+    On Error Goto 0
+    Set LoadImageAnalysis = res
+End Function
+
+' Turn the stored analysis into a prompt block the website builder can use
+Function BuildImageAnalysisNotes(imgUrls, analysis)
+    Dim sb, lines, i, ln, fileName, entry, altT, descT, any
+    sb = ""
+    any = False
+    If Len(imgUrls) = 0 Then
+        BuildImageAnalysisNotes = ""
+        Exit Function
+    End If
+    If IsNull(analysis) Then
+        BuildImageAnalysisNotes = ""
+        Exit Function
+    End If
+    lines = Split(imgUrls, vbCrLf)
+    For i = 0 To UBound(lines)
+        ln = Trim(lines(i))
+        If Len(ln) > 0 Then
+            fileName = FileBaseName(ln)
+            If analysis.Exists(fileName) Then
+                Set entry = analysis(fileName)
+                altT = entry("alt")
+                descT = entry("description")
+                If Len(descT) > 0 Then
+                    If any Then sb = sb & vbCrLf
+                    sb = sb & "- " & ln & ": " & descT
+                    If Len(altT) > 0 Then sb = sb & " (suggested alt text: " & altT & ")"
+                    any = True
+                ElseIf Len(altT) > 0 Then
+                    If any Then sb = sb & vbCrLf
+                    sb = sb & "- " & ln & ": photo not analyzed, alt text based on the file name: " & altT
+                    any = True
+                End If
+            End If
+        End If
+    Next
+    BuildImageAnalysisNotes = sb
+End Function
+
+' Split a data url ("data:image/jpeg;base64,....") into media type + payload
+Function ParseDataUrl(dataUrl)
+    Dim d, s, p, mt
+    Set d = Server.CreateObject("Scripting.Dictionary")
+    d.Add "media_type", "image/jpeg"
+    d.Add "data", ""
+    s = CStr(dataUrl)
+    If Left(s, 5) = "data:" Then
+        p = InStr(1, s, ";base64,", 1)
+        If p > 0 Then
+            mt = Mid(s, 6, p - 6)
+            If InStr(1, mt, "/", 1) > 0 Then d("media_type") = mt
+            d("data") = Mid(s, p + 8)
+        End If
+    Else
+        d("data") = s
+    End If
+    Set ParseDataUrl = d
+End Function
+
+' Build the multimodal message array for an OpenAI compatible endpoint
+Function BuildVisionMessagesJson(items, promptText)
+    Dim sb, keys, i, fileName, dataUrl
+    sb = "{""role"": ""user"", ""content"": ["
+    sb = sb & "{""type"": ""text"", ""text"": """ & EscapeJsonString(promptText) & """}"
+    keys = items.Keys
+    For i = 0 To UBound(keys)
+        fileName = CStr(keys(i))
+        dataUrl = CStr(items(fileName))
+        If Len(dataUrl) > 0 Then
+            sb = sb & ", {""type"": ""image_url"", ""image_url"": {""url"": """ & dataUrl & """}}"
+        End If
+    Next
+    sb = sb & "]}"
+    BuildVisionMessagesJson = "[" & sb & "]"
+End Function
+
+' Build the multimodal message array for the Anthropic messages API
+Function BuildAnthropicVisionMessagesJson(items, promptText)
+    Dim sb, keys, i, fileName, dataUrl, info
+    sb = "[{""role"": ""user"", ""content"": ["
+    keys = items.Keys
+    For i = 0 To UBound(keys)
+        fileName = CStr(keys(i))
+        dataUrl = CStr(items(fileName))
+        If Len(dataUrl) > 0 Then
+            Set info = ParseDataUrl(dataUrl)
+            sb = sb & "{""type"": ""image"", ""source"": {""type"": ""base64"", ""media_type"": """ & info("media_type") & """, ""data"": """ & info("data") & """}}, "
+        End If
+    Next
+    sb = sb & "{""type"": ""text"", ""text"": """ & EscapeJsonString(promptText) & """}]}]"
+    BuildAnthropicVisionMessagesJson = sb
+End Function
+
+' Ask a vision capable model to look at the photos.
+' Returns a Dictionary: type = "final" | "error", content, error
+Function CallLLMVision(endpoint, model, apiKey, items, promptText)
+    Dim res, finalEndpoint, url, bodyStr, raw, parsed, text
+    Set res = Server.CreateObject("Scripting.Dictionary")
+    res.Add "type", "error"
+    res.Add "content", ""
+    res.Add "error", ""
+
+    finalEndpoint = endpoint
+    If Right(finalEndpoint, 1) = "/" Then finalEndpoint = Left(finalEndpoint, Len(finalEndpoint) - 1)
+    If Len(finalEndpoint) = 0 Then
+        res("error") = "No LLM endpoint configured"
+        Set CallLLMVision = res
+        Exit Function
+    End If
+    If Len(model) = 0 Then
+        res("error") = "No vision model configured"
+        Set CallLLMVision = res
+        Exit Function
+    End If
+
+    If IsAnthropicEndpoint(endpoint) Then
+        If Right(LCase(finalEndpoint), Len("/v1/messages")) = "/v1/messages" Then
+            url = finalEndpoint
+        ElseIf Right(LCase(finalEndpoint), Len("/v1")) = "/v1" Then
+            url = finalEndpoint & "/messages"
+        Else
+            url = finalEndpoint & "/v1/messages"
+        End If
+        bodyStr = "{""model"": """ & model & """, ""max_tokens"": 4096, ""messages"": " & BuildAnthropicVisionMessagesJson(items, promptText) & "}"
+    Else
+        url = finalEndpoint & "/v1/chat/completions"
+        bodyStr = "{""model"": """ & model & """, ""stream"": false, ""max_tokens"": 4096, ""messages"": " & BuildVisionMessagesJson(items, promptText) & "}"
+    End If
+
+    raw = LlmHttpPost(url, apiKey, bodyStr)
+    If Left(raw, 6) = "ERROR:" Then
+        res("error") = Mid(raw, 8)
+        Set CallLLMVision = res
+        Exit Function
+    End If
+
+    text = ""
+    Dim truncated
+    truncated = False
+    On Error Resume Next
+    Set parsed = ASPPY.JSON.Decode(raw)
+    If IsObject(parsed) Then
+        If parsed.Exists("choices") Then
+            If Not IsNull(parsed("choices")(0)("message")("content")) Then text = CStr(parsed("choices")(0)("message")("content"))
+            If Len(text) = 0 Then
+                If parsed("choices")(0)("message").Exists("reasoning_content") Then
+                    If Not IsNull(parsed("choices")(0)("message")("reasoning_content")) Then text = CStr(parsed("choices")(0)("message")("reasoning_content"))
+                End If
+            End If
+            If parsed("choices")(0).Exists("finish_reason") Then
+                If parsed("choices")(0)("finish_reason") = "length" Then truncated = True
+            End If
+        ElseIf parsed.Exists("content") Then
+            text = AnthropicExtractText(parsed)
+            If parsed.Exists("stop_reason") Then
+                If parsed("stop_reason") = "max_tokens" Then truncated = True
+            End If
+        End If
+    End If
+    On Error Goto 0
+
+    If Len(Trim(text)) = 0 Then
+        If truncated Then
+            res("error") = "The vision model ran out of tokens (max_tokens). Increase max_tokens in the admin panel (Extra LLM Parameters) or use a smaller/faster vision model."
+        Else
+            res("error") = "Empty response from the vision model"
+        End If
+        Set CallLLMVision = res
+        Exit Function
+    End If
+
+    res("type") = "final"
+    res("content") = text
+    res("truncated") = truncated
+    Set CallLLMVision = res
+End Function
+
+' Extract the first json array (or object) from a model answer
+Function ExtractJsonBlock(text)
+    Dim s, a, b, p
+    s = Trim(CStr(text))
+    p = InStr(1, s, "```", 1)
+    If p > 0 Then
+        s = Trim(Mid(s, p + 3))
+        p = InStr(1, s, "```", 1)
+        If p > 0 Then s = Trim(Left(s, p - 1))
+    End If
+    a = InStr(1, s, "[", 1)
+    b = InStrRev(s, "]")
+    If a > 0 And b > a Then
+        ExtractJsonBlock = Mid(s, a, b - a + 1)
+        Exit Function
+    End If
+    a = InStr(1, s, "{", 1)
+    b = InStrRev(s, "}")
+    If a > 0 And b > a Then
+        ExtractJsonBlock = Mid(s, a, b - a + 1)
+    Else
+        ExtractJsonBlock = ""
+    End If
+End Function
+
+' Look at the uploaded photos with a vision model and store the result.
+' Body: { project_id, images: [ { filename, data_url } ] }
+Function HandleAnalyzeImages()
+    RequireAuth()
+
+    Dim body, projectId, folderName, items, keys, i, imgObj, fileName, dataUrl
+    Dim enabled, endpoint, apiKey, model, promptText, visionResult
+    Dim results, analyzed, errMsg, parsedResults
+    Dim altT, descT, row, known, fallbackRow, conn, out
+    Set body = ParseJsonBody()
+    If IsNull(body) Then
+        Response.Write JsonError("Invalid JSON body", 400)
+        Exit Function
+    End If
+
+    projectId = ""
+    If body.Exists("project_id") Then projectId = Trim("" & body("project_id"))
+    If Len(projectId) = 0 Then
+        Response.Write JsonError("project_id required", 400)
+        Exit Function
+    End If
+
+    folderName = GetOwnedProjectFolder(projectId)
+    If IsNull(folderName) Then
+        Response.Write JsonError("Project not found", 404)
+        Exit Function
+    End If
+
+    If Not body.Exists("images") Then
+        Response.Write JsonError("images required", 400)
+        Exit Function
+    End If
+
+    Set items = Server.CreateObject("Scripting.Dictionary")
+    On Error Resume Next
+    For Each imgObj In body("images")
+        fileName = ""
+        dataUrl = ""
+        If imgObj.Exists("filename") Then fileName = CStr(imgObj("filename"))
+        If imgObj.Exists("data_url") Then dataUrl = CStr(imgObj("data_url"))
+        If Len(fileName) > 0 And Len(dataUrl) > 0 Then
+            If Not items.Exists(fileName) Then items.Add fileName, dataUrl
+        End If
+    Next
+    On Error Goto 0
+
+    If items.Count = 0 Then
+        Response.Write JsonError("No images to analyze", 400)
+        Exit Function
+    End If
+
+    ' Is the analysis enabled?
+    enabled = GetConfigValue("enable_image_analysis")
+    If enabled <> "1" Then
+        Response.Write JsonError("Image analysis is disabled by the administrator", 403)
+        Exit Function
+    End If
+
+    ' Which model looks at the photos? (no vision model = the main model)
+    endpoint = GetConfigValue("llm_endpoint")
+    apiKey = GetConfigValue("llm_api_key")
+    model = Trim(GetConfigValue("vision_model"))
+    If Len(model) = 0 Then model = GetConfigValue("llm_model")
+
+    Set results = Server.CreateObject("Scripting.Dictionary")
+    analyzed = False
+    errMsg = ""
+
+    ' Does this model look at images? It is remembered per project + model, so
+    ' a model that cannot see images is not asked again for every generation.
+    Dim priorState
+    priorState = GetVisionState(projectId, model)
+
+    If priorState = "0" Then
+        ' Known: this model cannot look at images
+        errMsg = GetVisionError(projectId, model)
+        If Len(errMsg) = 0 Then errMsg = "The configured model cannot look at images."
+    Else
+        promptText = BuildVisionPrompt(items)
+        Set visionResult = CallLLMVision(endpoint, model, apiKey, items, promptText)
+
+        If visionResult("type") = "final" Then
+            ' The model answered: read the alt text + description of every photo
+            Set parsedResults = ParseVisionResult(visionResult("content"), items)
+            Dim pItems, pi
+            pItems = parsedResults.Items
+            For pi = 0 To UBound(pItems)
+                Set row = pItems(pi)
+                results.Add results.Count, row
+                analyzed = True
+            Next
+
+            If Not analyzed Then
+                ' Nothing usable: maybe the model refused to look at the image
+                If InStr(1, LCase(CStr(visionResult("content"))), "not supported", 1) > 0 Or InStr(1, LCase(CStr(visionResult("content"))), "cannot", 1) > 0 Or InStr(1, LCase(CStr(visionResult("content"))), "no image", 1) > 0 Then
+                    errMsg = "The configured model cannot look at images. Set a vision model in the admin panel."
+                Else
+                    errMsg = "The vision model did not return a usable answer."
+                End If
+            End If
+        Else
+            errMsg = visionResult("error")
+        End If
+
+        If analyzed Then
+            SaveVisionState projectId, model, 1, ""
+        Else
+            SaveVisionState projectId, model, 0, errMsg
+        End If
+    End If
+
+    ' Store the analysis (and make sure every photo ends up with an alt text)
+    Set conn = OpenDB()
+    On Error Resume Next
+    conn.Execute "CREATE TABLE IF NOT EXISTS image_analysis (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, filename TEXT NOT NULL, alt_text TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(project_id, filename))"
+    Err.Clear
+
+    ' 1) the analyzed photos
+    keys = results.Keys
+    For i = 0 To UBound(keys)
+        Set row = results(keys(i))
+        conn.Execute "INSERT OR REPLACE INTO image_analysis (project_id, filename, alt_text, description) VALUES (" & CLng(projectId) & ", " & SqlEscape(row("filename")) & ", " & SqlEscape(row("alt")) & ", " & SqlEscape(row("description")) & ")"
+    Next
+
+    ' 2) the photos without analysis: a readable fallback alt text
+    keys = items.Keys
+    For i = 0 To UBound(keys)
+        fileName = CStr(keys(i))
+        known = False
+        Dim resultItems, ri
+        resultItems = results.Items
+        For ri = 0 To UBound(resultItems)
+            Set row = resultItems(ri)
+            If row("filename") = FileBaseName(fileName) Then known = True
+        Next
+        If Not known Then
+            Set fallbackRow = Server.CreateObject("Scripting.Dictionary")
+            fallbackRow.Add "filename", FileBaseName(fileName)
+            fallbackRow.Add "alt", AltFromFileName(fileName)
+            fallbackRow.Add "description", ""
+            results.Add "fb_" & fileName, fallbackRow
+            conn.Execute "INSERT OR REPLACE INTO image_analysis (project_id, filename, alt_text, description) VALUES (" & CLng(projectId) & ", " & SqlEscape(FileBaseName(fileName)) & ", " & SqlEscape(fallbackRow("alt")) & ", '')"
+        End If
+    Next
+    Err.Clear
+    conn.Close
+    On Error Goto 0
+
+    Set out = Server.CreateObject("Scripting.Dictionary")
+    out.Add "results", results
+    out.Add "analyzed", analyzed
+    out.Add "error", errMsg
+    out.Add "model", model
+
+    Response.Write JsonOk(out)
+End Function
+
+' Has the model already proved that it cannot look at images?
+' Returns "1" (works), "0" (does not work) or "" (not tried yet with this model)
+Function GetVisionState(projectId, model)
+    Dim conn, rs
+    GetVisionState = ""
+    On Error Resume Next
+    Set conn = OpenDB()
+    Set rs = conn.Execute("SELECT ok FROM vision_state WHERE project_id=" & CLng(projectId) & " AND model=" & SqlEscape(model))
+    If Not rs.EOF Then
+        If CLng(rs("ok").Value) = 1 Then
+            GetVisionState = "1"
+        Else
+            GetVisionState = "0"
+        End If
+    End If
+    rs.Close
+    conn.Close
+    On Error Goto 0
+End Function
+
+' The error message of the last failed image analysis
+Function GetVisionError(projectId, model)
+    Dim conn, rs
+    GetVisionError = ""
+    On Error Resume Next
+    Set conn = OpenDB()
+    Set rs = conn.Execute("SELECT error FROM vision_state WHERE project_id=" & CLng(projectId) & " AND model=" & SqlEscape(model))
+    If Not rs.EOF Then
+        If Not IsNull(rs("error").Value) Then GetVisionError = CStr(rs("error").Value)
+    End If
+    rs.Close
+    conn.Close
+    On Error Goto 0
+End Function
+
+' Remember whether the model can look at images (per project + model)
+Sub SaveVisionState(projectId, model, ok, errText)
+    Dim conn
+    On Error Resume Next
+    Set conn = OpenDB()
+    conn.Execute "CREATE TABLE IF NOT EXISTS vision_state (project_id INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', ok INTEGER NOT NULL DEFAULT 0, error TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY (project_id, model))"
+    Err.Clear
+    conn.Execute "INSERT OR REPLACE INTO vision_state (project_id, model, ok, error, updated_at) VALUES (" & CLng(projectId) & ", " & SqlEscape(model) & ", " & CLng(ok) & ", " & SqlEscape(errText) & ", datetime('now'))"
+    Err.Clear
+    conn.Close
+    On Error Goto 0
+End Sub
 
 ' Look up a project owned by the current user; returns its name or Null
 Function GetOwnedProjectName(projectId)
@@ -5969,29 +7191,29 @@ End Function
 
 Function HandleListBackups()
     RequireAuth()
-    
+
     Dim projectId, folderName, projectDir, backupsDir, fso
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     backupsDir = projectDir & "backups\"
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
-    
+
     Dim backups, idx, folder, sub_
     Set backups = Server.CreateObject("Scripting.Dictionary")
     idx = 0
-    
+
     If fso.FolderExists(backupsDir) Then
         Set folder = fso.GetFolder(backupsDir)
         For Each sub_ In folder.SubFolders
@@ -6007,28 +7229,28 @@ Function HandleListBackups()
             idx = idx + 1
         Next
     End If
-    
+
     Response.Write JsonOk(backups)
 End Function
 
 Function HandleRestoreBackup()
     RequireAuth()
-    
+
     Dim body, projectId, backupName, folderName, projectDir, backupDir, fso
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     projectId = "" & body("project_id")
     backupName = "" & body("backup")
-    
+
     If Len(projectId) = 0 Or Len(backupName) = 0 Then
         Response.Write JsonError("project_id and backup required", 400)
         Exit Function
     End If
-    
+
     If ContainsPathTraversal(backupName) Then
         Response.Write JsonError("Invalid backup name", 400)
         Exit Function
@@ -6037,22 +7259,22 @@ Function HandleRestoreBackup()
         Response.Write JsonError("Invalid backup name", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     backupDir = projectDir & "backups\" & backupName & "\"
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
     If Not fso.FolderExists(backupDir) Then
         Response.Write JsonError("Backup not found", 404)
         Exit Function
     End If
-    
+
     ' First back up the CURRENT version, so a restore is also undoable
     Dim safeDir, ts
     ts = MakeTimestamp()
@@ -6067,7 +7289,7 @@ Function HandleRestoreBackup()
     If fso.FileExists(projectDir & "script.js") Then
         fso.CopyFile projectDir & "script.js", safeDir & "script.js"
     End If
-    
+
     ' Restore files from the chosen backup
     Dim restored, bf2, ext2
     restored = 0
@@ -6080,13 +7302,13 @@ Function HandleRestoreBackup()
             restored = restored + 1
         End If
     Next
-    
+
     ' Update project timestamp
     Dim conn2
     Set conn2 = OpenDB()
     conn2.Execute "UPDATE projects SET updated_at=datetime('now') WHERE id=" & CLng(projectId)
     conn2.Close
-    
+
     Dim result
     Set result = Server.CreateObject("Scripting.Dictionary")
     result.Add "message", "Restored " & restored & " file(s) from backup " & backupName
@@ -6097,33 +7319,33 @@ End Function
 ' Download the project (site files + images) as a single autonome.zip
 Function HandleDownloadProject()
     RequireAuth()
-    
+
     Dim projectId, folderName, projectDir, fso, tmpBase, stageDir, zipPath
     projectId = Request.QueryString("project_id")
     If Len(projectId) = 0 Then
         Response.Write JsonError("project_id required", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
     If Not fso.FolderExists(projectDir) Then
         Response.Write JsonError("Project folder not found", 404)
         Exit Function
     End If
-    
+
     ' Stage the deliverable files (no backups, no temp files) in autonome\ and zip that
     tmpBase = projectDir & "_ziptmp\"
     If fso.FolderExists(tmpBase) Then DeleteFolderRecursive fso, tmpBase
     stageDir = tmpBase & "autonome\"
     EnsureDir stageDir
-    
+
     Dim names, i
     names = Array("index.html", "style.css", "script.js", "favicon.ico")
     For i = 0 To UBound(names)
@@ -6131,7 +7353,7 @@ Function HandleDownloadProject()
             fso.CopyFile projectDir & names(i), stageDir & names(i), True
         End If
     Next
-    
+
     If fso.FolderExists(projectDir & "img") Then
         EnsureDir stageDir & "img"
         Dim imgFolder, f
@@ -6140,13 +7362,13 @@ Function HandleDownloadProject()
             fso.CopyFile f.Path, stageDir & "img\" & f.Name, True
         Next
     End If
-    
+
     zipPath = tmpBase & "autonome.zip"
     ASPPY.Zip.Zip Left(stageDir, Len(stageDir) - 1), zipPath
-    
+
     ' Remove the staging folder; the zip itself is deleted after sending
     DeleteFolderRecursive fso, Left(stageDir, Len(stageDir) - 1)
-    
+
     Response.BinaryFile zipPath, False, True
 End Function
 
@@ -6155,16 +7377,16 @@ End Function
 ' image paths so they resolve to the live project's img folder.
 Function HandlePreviewBackup()
     RequireAuth()
-    
+
     Dim projectId, backupName, folderName, projectDir, backupDir, fso, content
     projectId = Request.QueryString("project_id")
     backupName = Request.QueryString("backup")
-    
+
     If Len(projectId) = 0 Or Len(backupName) = 0 Then
         Response.Write JsonError("project_id and backup required", 400)
         Exit Function
     End If
-    
+
     If ContainsPathTraversal(backupName) Then
         Response.Write JsonError("Invalid backup name", 400)
         Exit Function
@@ -6173,32 +7395,32 @@ Function HandlePreviewBackup()
         Response.Write JsonError("Invalid backup name", 400)
         Exit Function
     End If
-    
+
     folderName = GetOwnedProjectFolder(projectId)
     If IsNull(folderName) Then
         Response.Write JsonError("Project not found", 404)
         Exit Function
     End If
-    
+
     projectDir = GetProjectDir(folderName)
     backupDir = projectDir & "backups\" & backupName & "\"
-    
+
     Set fso = Server.CreateObject("Scripting.FileSystemObject")
     If Not fso.FileExists(backupDir & "index.html") Then
         Response.ContentType = "text/html"
         Response.Write "<!DOCTYPE html><html><body style=""font-family:sans-serif;padding:2rem;color:#555""><p>This backup has no index.html to preview.</p></body></html>"
         Exit Function
     End If
-    
+
     content = ReadFileContent(fso, backupDir & "index.html")
     If IsNull(content) Then content = ""
-    
+
     ' Relative img/ references point at the live project's images (backups store no images)
     content = Replace(content, "src=""img/", "src=""../../img/")
     content = Replace(content, "src='img/", "src='../../img/")
     content = Replace(content, "url('img/", "url('../../img/")
     content = Replace(content, "url(""img/", "url(""../../img/")
-    
+
     ' <base> makes css/js resolve inside the backup folder itself
     Dim baseHref, headPos
     baseHref = GetProjectUrlPrefix(folderName) & "backups/" & backupName & "/"
@@ -6208,18 +7430,18 @@ Function HandlePreviewBackup()
     Else
         content = "<base href=""" & baseHref & """>" & content
     End If
-    
+
     Response.ContentType = "text/html"
     Response.Write content
 End Function
 
 Function HandleAdminGetUsers()
     RequireAdmin()
-    
+
     Dim conn, rs, users, idx
     Set conn = OpenDB()
     Set rs = conn.Execute("SELECT id, username, email, role, created_at FROM users ORDER BY created_at ASC")
-    
+
     Set users = Server.CreateObject("Scripting.Dictionary")
     idx = 0
     Do While Not rs.EOF
@@ -6230,44 +7452,113 @@ Function HandleAdminGetUsers()
         u.Add "email", rs("email").Value
         u.Add "role", rs("role").Value
         u.Add "created_at", rs("created_at").Value
-        
+
         users.Add idx, u
         idx = idx + 1
         rs.MoveNext
     Loop
     rs.Close
     conn.Close
-    
+
     Response.Write JsonOk(users)
+End Function
+
+' All sites of all users (admin only): project name, owner, created/updated date
+' and the public URL of the generated website.
+Function HandleAdminGetSites()
+    RequireAdmin()
+
+    Dim conn, rs, sites, idx
+    Set conn = OpenDB()
+
+    Dim sql
+    sql = "SELECT p.id AS id, p.project_name AS project_name, p.folder AS folder, " & _
+          "p.created_at AS created_at, p.updated_at AS updated_at, u.username AS username " & _
+          "FROM projects p LEFT JOIN users u ON u.id = p.user_id ORDER BY p.updated_at DESC"
+
+    On Error Resume Next
+    Set rs = conn.Execute(sql)
+    If Err.Number <> 0 Then
+        Err.Clear
+        Set rs = conn.Execute("SELECT id, project_name, folder, created_at, updated_at FROM projects ORDER BY updated_at DESC")
+    End If
+    On Error Goto 0
+
+    Set sites = Server.CreateObject("Scripting.Dictionary")
+    idx = 0
+    Do While Not rs.EOF
+        Dim s
+        Set s = Server.CreateObject("Scripting.Dictionary")
+        s.Add "id", CLng(rs("id").Value)
+        s.Add "name", CStr(rs("project_name").Value)
+
+        Dim ownerName
+        ownerName = ""
+        On Error Resume Next
+        If Not IsNull(rs("username").Value) Then ownerName = CStr(rs("username").Value)
+        Err.Clear
+        On Error Goto 0
+        s.Add "owner", ownerName
+
+        Dim folderVal
+        folderVal = ""
+        On Error Resume Next
+        If Not IsNull(rs("folder").Value) Then folderVal = CStr(rs("folder").Value)
+        Err.Clear
+        On Error Goto 0
+        s.Add "folder", folderVal
+
+        Dim createdVal, updatedVal
+        createdVal = ""
+        updatedVal = ""
+        On Error Resume Next
+        If Not IsNull(rs("created_at").Value) Then createdVal = CStr(rs("created_at").Value)
+        If Not IsNull(rs("updated_at").Value) Then updatedVal = CStr(rs("updated_at").Value)
+        Err.Clear
+        On Error Goto 0
+        s.Add "created_at", createdVal
+        s.Add "updated_at", updatedVal
+
+        ' Root relative url of the generated site
+        s.Add "url", GetProjectUrlPrefix(folderVal) & "index.html"
+
+        sites.Add idx, s
+        idx = idx + 1
+        rs.MoveNext
+    Loop
+    rs.Close
+    conn.Close
+
+    Response.Write JsonOk(sites)
 End Function
 
 Function HandleAdminUpdateUser()
     RequireAdmin()
-    
+
     Dim body, userId, newRole, conn
     Set body = ParseJsonBody()
     If IsNull(body) Then
         Response.Write JsonError("Invalid JSON body", 400)
         Exit Function
     End If
-    
+
     userId = body("user_id")
     newRole = body("role")
-    
+
     If Len(userId) = 0 Or Len(newRole) = 0 Then
         Response.Write JsonError("user_id and role required", 400)
         Exit Function
     End If
-    
+
     If newRole <> "admin" And newRole <> "user" Then
         Response.Write JsonError("Role must be 'admin' or 'user'", 400)
         Exit Function
     End If
-    
+
     Set conn = OpenDB()
     conn.Execute "UPDATE users SET role=" & SqlEscape(newRole) & " WHERE id=" & CLng(userId)
     conn.Close
-    
+
     Response.Write JsonOk("User role updated")
 End Function
 
@@ -6333,16 +7624,24 @@ ElseIf action = "preview_backup" Then
     HandlePreviewBackup
 ElseIf action = "list_images" Then
     HandleListImages
+ElseIf action = "edit_image" Then
+    HandleEditImage
 ElseIf action = "delete_image" Then
     HandleDeleteImage
+ElseIf action = "set_hero_image" Then
+    HandleSetHeroImage
 ElseIf action = "list_backups" Then
     HandleListBackups
 ElseIf action = "restore_backup" Then
     HandleRestoreBackup
 ElseIf action = "admin_get_users" Then
     HandleAdminGetUsers
+ElseIf action = "admin_get_sites" Then
+    HandleAdminGetSites
 ElseIf action = "admin_update_user" Then
     HandleAdminUpdateUser
+ElseIf action = "analyze_images" Then
+    HandleAnalyzeImages
 ElseIf action = "rename_project" Then
     HandleRenameProject
 ElseIf action = "update_notes" Then
@@ -6358,8 +7657,8 @@ ElseIf action = "ping" Then
 ElseIf action = "version" Then
     Dim v
     Set v = Server.CreateObject("Scripting.Dictionary")
-    v.Add "version", "2026-09-10-blocks-guard"
-    v.Add "parse", "single-file index.html + 1920px resize + ID blocks"
+    v.Add "version", "2026-12-10-hero-image"
+    v.Add "parse", "single-file index.html + 1920px resize + ID blocks + AI photo analysis"
     Response.Write JsonOk(v)
 Else
     Response.Status = "404 Not Found"

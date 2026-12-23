@@ -1,0 +1,4 @@
+# Local data: database (users, API keys) and generated websites
+app.db
+app.db-*
+**/sites/
