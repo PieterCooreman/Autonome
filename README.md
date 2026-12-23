@@ -53,12 +53,15 @@ The ASPPY source folder is **not** required — install the runtime with `pip` (
   - [Project workspace (AI Builder)](#project-workspace-ai-builder)
 - [How a generation works](#how-a-generation-works)
 - [Uploading images](#uploading-images)
+  - [AI photo analysis](#ai-photo-analysis)
+  - [Editing photos](#editing-photos)
 - [Version history & restores](#version-history--restores)
 - [Downloading your site](#downloading-your-site)
 - [Admin panel](#admin-panel)
   - [LLM configuration](#llm-configuration)
   - [Email settings](#email-settings)
   - [Users](#users)
+  - [Sites](#sites)
 - [Where files are stored](#where-files-are-stored)
 - [The API at a glance](#the-api-at-a-glance)
 - [Tips for best results](#tips-for-best-results)
@@ -77,6 +80,10 @@ The ASPPY source folder is **not** required — install the runtime with `pip` (
   page.
 - **Bring your own photos** — upload images; the AI weaves them into the design. Images wider
   than 1920 px are automatically resized.
+- **AI photo analysis** — a vision model looks at your photos, describes them for the agent and
+  writes a short alt text for each one.
+- **Built-in photo editor** — rotate photos, make them black & white or sepia, go back to the
+  original at any time, and pick the photo for the hero background.
 - **Version history** — a backup is created automatically before every generation. Preview any
   previous version full-screen and restore it with one click (restores are also backed up, so
   nothing is ever lost).
@@ -97,7 +104,9 @@ The ASPPY source folder is **not** required — install the runtime with `pip` (
 ## Requirements
 
 - **Python 3.9+** installed on the server (Windows, Linux or macOS).
-- **ASPPY** installed via pip: `pip install asppy`. The ASPPY source folder is **not**
+- **ASPPY** with its extras, installed via pip: `pip install "asppy[all]"`. The plain
+  `pip install asppy` is not enough: Autonome needs `bcrypt` to create the default administrator
+  and store passwords, and `pillow` to resize photos. The ASPPY source folder is **not**
   included with, or needed by, this app — Autonome runs entirely on the pip-installed runtime.
   (See https://github.com/PieterCooreman/ASPPY and https://www.piwheels.org/project/asppy/.)
 - An LLM endpoint to point at. Recommended: a local server such as **LM Studio** or **Ollama**
@@ -123,12 +132,17 @@ Usage:  asppy [host] [port] [docroot]
         asppy 0.0.0.0 8080 www
 ```
 
-Or, on Windows, double-click `start_www.bat` — it stops anything already listening on port
+Or, on Windows, double-click `start.bat` — it stops anything already listening on port
 8080, starts the server and opens `http://localhost:8080` in your browser. (Adjust the `docroot`
 argument in the `.bat` if your app folder has a different name.)
 
 > In a source checkout the equivalent is `python ASPPY/server.py 0.0.0.0 8080 <folder>`, but after
-> `pip install asppy` the `asppy` command alone is enough.
+> `pip install "asppy[all]"` the `asppy` command alone is enough.
+
+> **LLM on the same machine or local network?** ASPPY blocks outgoing requests to local addresses
+> by default. Set `ASP_PY_ALLOW_LOCALHOST=1` (LLM on the same machine) or
+> `ASP_PY_ALLOW_PRIVATE_NETS=1` (LLM elsewhere on your network) as an environment variable before
+> you start the server.
 
 The database (`app.db`) is created automatically in the app folder on the first request. No
 setup step needed.
@@ -206,7 +220,8 @@ The workspace (`#/project/<id>`) is a split screen:
 
 - **Left: live preview.** An iframe showing the current site. Use the browser-style bar to
   **Copy** the site's URL or **Refresh** the preview. Uploaded photos appear as a thumbnail
-  strip above the preview; hover a thumbnail to delete it.
+  strip above the preview; use a thumbnail to edit or delete the photo (see
+  [Editing photos](#editing-photos)).
 - **Right: the AI Builder chat.** This is where you "talk" to the agent:
 
   - Type your request in the textarea. **Enter** sends; **Shift+Enter** inserts a newline.
@@ -267,6 +282,29 @@ still-running job when you come back.
 4. The AI sees the image list as part of every prompt and uses the photos in the design.
    Thumbnails appear above the preview. A photo can be deleted from the thumbnail strip.
 
+### AI photo analysis
+
+When photo analysis is on (see [LLM configuration](#llm-configuration)), a vision model looks at
+every photo right after the upload. It writes a description, which helps the agent put the photo
+in the right place, and a short alt text for the generated site. Photos without an analysis are
+tried again before the next generation.
+
+The analysis needs a model that can look at images. If yours cannot, set a separate **Vision
+model** in the admin panel. Without a vision model everything else keeps working; the alt text is
+then derived from the filename.
+
+### Editing photos
+
+Open a photo from the thumbnail strip to:
+
+- **Rotate** it left or right in steps of 90°.
+- Apply an effect: **black & white** or **sepia**.
+- Go back to the **original**, which is always kept.
+- **Use as hero** — the AI uses this photo as the background of the hero section in every
+  generation. Click again to undo.
+
+Photos cannot be edited while a generation is running.
+
 > The AI is instructed to reference images with the exact relative paths it is given
 > (`img/<filename>`), so generated sites work even after download/moving to any host.
 
@@ -294,7 +332,7 @@ host.
 
 ## Admin panel
 
-Only administrators see the **Admin** tab in the header. The panel has three tabs.
+Only administrators see the **Admin** tab in the header. The panel has four tabs.
 
 ### LLM configuration
 
@@ -304,6 +342,8 @@ Only administrators see the **Admin** tab in the header. The panel has three tab
 | **API Key** | Needed for LM Studio remote access (and any OpenAI/Anthropic key). |
 | **Model Name** | Click **↻ Models** to fetch the model list from the endpoint (OpenAI `/v1/models`; Anthropic returns a curated list). You can also type a model manually with the **✎ Edit** toggle. |
 | **Wikipedia tools** | On/off — lets the AI research topics via `search_wikipedia` / `get_wikipedia_page` while building. |
+| **Photo analysis (AI vision)** | On/off — lets the AI look at uploaded photos. On by default. |
+| **Vision Model** | Optional model for the photo analysis only. Empty = use the model above. |
 | **System Prompt** | Optional extra instructions prepended to every generation. |
 | **Extra LLM Parameters** | Optional JSON, e.g. `"temperature": 0.7, "max_tokens": 8192`. |
 | **Internal URL** | The address the app uses to reach *itself* for the async worker (bypasses a reverse proxy). Must match the port ASPPY listens on, e.g. `http://127.0.0.1:8058` behind IIS ARR. |
@@ -326,6 +366,11 @@ generation is complete".
 A table of every account (username, email, role, created date) where an admin can promote users
 to **admin** or demote them back to **user**.
 
+### Sites
+
+A sortable list of every website on this server: name, owner, created and last updated date, and
+a link to the site.
+
 ---
 
 ## Where files are stored
@@ -347,6 +392,7 @@ here is just an example). Relative to that folder:
         │                            never used in URLs or paths)
         ├── index.html             The generated website
         ├── img/                   Uploaded photos (resized to max 1920 px)
+        │   └── _originals/        Untouched originals of edited photos
         └── backups/
             └── <timestamp>/       A copy of the site before each generation/restore
 ```
@@ -369,10 +415,10 @@ with a `json=` field, or `multipart/form-data` for uploads). Main actions:
 | `get_config`, `save_config`, `list_models` | Admin LLM/email configuration. |
 | `get_projects`, `create_project`, `rename_project`, `copy_project`, `delete_project`, `reset_project`, `update_notes`, `get_notes` | Project management. |
 | `generate_website`, `generate_worker`, `generate_status`, `cancel_generation`, `active_job`, `keepalive` | AI generation jobs. |
-| `upload_image`, `list_images`, `delete_image` | Image handling. |
+| `upload_image`, `list_images`, `edit_image`, `set_hero_image`, `analyze_images`, `delete_image` | Image handling. |
 | `list_backups`, `restore_backup`, `preview_backup`, `download_project`, `get_project_files` | History and exports. |
 | `get_chat_history` | Per-project chat log. |
-| `admin_get_users`, `admin_update_user` | User administration. |
+| `admin_get_users`, `admin_update_user`, `admin_get_sites` | User and site administration. |
 | `version`, `ping` | Health/version info. |
 
 Sessions are cookie-based; the SPA pings `keepalive` every 5 minutes while logged in.

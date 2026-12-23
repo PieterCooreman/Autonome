@@ -6546,8 +6546,14 @@ Function ParseVisionResult(text, items)
         Exit Function
     End If
 
+    ' A JSON list decodes to an array (no Set), a single photo to an object (Set)
     On Error Resume Next
-    Set parsed = ASPPY.JSON.Decode(jsonBlock)
+    If Left(jsonBlock, 1) = "[" Then
+        parsed = ASPPY.JSON.Decode(jsonBlock)
+    Else
+        Set parsed = ASPPY.JSON.Decode(jsonBlock)
+    End If
+    Err.Clear
     On Error Goto 0
 
     isArr = False
@@ -6952,6 +6958,49 @@ Function ExtractJsonBlock(text)
     End If
 End Function
 
+' True when the error says that the model itself cannot look at images. Every
+' other error (network, timeout, API key, rate limit, unusable answer, one bad
+' photo) can be gone next time, so it must not be remembered.
+Function IsVisionUnsupportedError(errText)
+    Dim t
+    IsVisionUnsupportedError = False
+    t = LCase("" & errText)
+    ' Our own message after the model refused to look at a photo
+    If InStr(t, "model cannot look at images") > 0 Then
+        IsVisionUnsupportedError = True
+        Exit Function
+    End If
+    If Left(t, 5) <> "http " Then Exit Function
+    Select Case Mid(t, 6, 3)
+        Case "401", "403", "408", "429", "502", "503", "504"
+            Exit Function
+    End Select
+    ' A problem with this one photo, not with the model
+    If InStr(t, "format") > 0 Or InStr(t, "media type") > 0 Or InStr(t, "media_type") > 0 Or InStr(t, "mime") > 0 Or InStr(t, "too large") > 0 Then Exit Function
+    If InStr(t, "image") = 0 And InStr(t, "vision") = 0 And InStr(t, "multimodal") = 0 Then Exit Function
+    IsVisionUnsupportedError = (InStr(t, "not support") > 0 Or InStr(t, "n't support") > 0 Or _
+                                InStr(t, "unsupported") > 0 Or InStr(t, "only supported") > 0 Or _
+                                InStr(t, "support image input") > 0 Or InStr(t, "unknown variant") > 0 Or _
+                                InStr(t, "required for image input") > 0)
+End Function
+
+' True when the model answers in words that it cannot see the photos
+Function IsVisionRefusal(answer)
+    Dim t, phrases, p
+    IsVisionRefusal = False
+    t = Replace(LCase("" & answer), ChrW(8217), "'")
+    phrases = Array("not supported", "no image", "text-only", "text-based", _
+                    "cannot see", "can't see", "cannot view", "can't view", "cannot look", "can't look", _
+                    "unable to see", "unable to view", "unable to look", "not able to see", "not able to view", _
+                    "cannot process image", "can't process image", "cannot analyze image", "can't analyze image")
+    For Each p In phrases
+        If InStr(t, p) > 0 Then
+            IsVisionRefusal = True
+            Exit Function
+        End If
+    Next
+End Function
+
 ' Look at the uploaded photos with a vision model and store the result.
 ' Body: { project_id, images: [ { filename, data_url } ] }
 Function HandleAnalyzeImages()
@@ -7022,13 +7071,16 @@ Function HandleAnalyzeImages()
 
     ' Does this model look at images? It is remembered per project + model, so
     ' a model that cannot see images is not asked again for every generation.
-    Dim priorState
+    ' Temporary failures (timeout, wrong API key, server down) are tried again.
+    Dim priorState, priorError, knownUnsupported
     priorState = GetVisionState(projectId, model)
+    priorError = ""
+    If priorState = "0" Then priorError = GetVisionError(projectId, model)
+    knownUnsupported = (priorState = "0" And IsVisionUnsupportedError(priorError))
 
-    If priorState = "0" Then
+    If knownUnsupported Then
         ' Known: this model cannot look at images
-        errMsg = GetVisionError(projectId, model)
-        If Len(errMsg) = 0 Then errMsg = "The configured model cannot look at images."
+        errMsg = priorError
     Else
         promptText = BuildVisionPrompt(items)
         Set visionResult = CallLLMVision(endpoint, model, apiKey, items, promptText)
@@ -7046,7 +7098,7 @@ Function HandleAnalyzeImages()
 
             If Not analyzed Then
                 ' Nothing usable: maybe the model refused to look at the image
-                If InStr(1, LCase(CStr(visionResult("content"))), "not supported", 1) > 0 Or InStr(1, LCase(CStr(visionResult("content"))), "cannot", 1) > 0 Or InStr(1, LCase(CStr(visionResult("content"))), "no image", 1) > 0 Then
+                If IsVisionRefusal(visionResult("content")) Then
                     errMsg = "The configured model cannot look at images. Set a vision model in the admin panel."
                 Else
                     errMsg = "The vision model did not return a usable answer."
@@ -7058,7 +7110,7 @@ Function HandleAnalyzeImages()
 
         If analyzed Then
             SaveVisionState projectId, model, 1, ""
-        Else
+        ElseIf priorState <> "1" And IsVisionUnsupportedError(errMsg) Then
             SaveVisionState projectId, model, 0, errMsg
         End If
     End If
