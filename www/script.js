@@ -726,8 +726,8 @@ function UserDashboard({ user, showToast, onLogout }) {
         h('p', { className: 'text-sm' }, 'Create your first project and let AI build your website.')
       ) : h('div', { className: 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5' },
         projList.map(p => h('div', { key: p.id, className: 'card card-interactive', onClick: () => window.location.hash = `#/project/${p.id}` },
-          h('div', { className: 'flex items-start justify-between mb-3' },
-            h('div', { style: { width: 42, height: 42, borderRadius: 12, background: 'rgba(249,115,22,0.12)', border: '1px solid rgba(249,115,22,0.25)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 20 } }, '\u{1F310}'),
+          h('div', { className: 'flex items-start justify-between gap-3 mb-3' },
+            h('div', { style: { width: 42, height: 42, flexShrink: 0, borderRadius: 12, background: 'rgba(249,115,22,0.12)', border: '1px solid rgba(249,115,22,0.25)', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 20 } }, '\u{1F310}'),
             h('div', { className: 'flex items-center gap-1 flex-wrap' },
               h('button', {
                 className: 'btn-ghost rounded-lg text-xs px-2 py-1',
