@@ -1351,6 +1351,12 @@ const IMPROVEMENT_GROUPS = [
 ];
 
 
+// Is this text an untouched example or starter idea? Then another one may replace it.
+const isStarterText = (text) => {
+  const s = String(text || '').trim();
+  return s === EXAMPLE_PROMPT || FIRST_PROMPT_SUGGESTIONS.includes(s);
+};
+
 function SuggestionsModal({ isFirst, onSelect, onClose }) {
   const handleSelect = (text) => {
     onSelect(text);
@@ -1365,7 +1371,7 @@ function SuggestionsModal({ isFirst, onSelect, onClose }) {
         h('div', { className: 'modal-body', style: { padding: '16px', overflowY: 'auto', maxHeight: '65vh', flex: 'none' } },
           isFirst
             ? h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
-                h('p', { className: 'text-xs mb-2', style: { color: 'var(--text-dim)' } }, 'Click a suggestion to add it to your prompt.'),
+                h('p', { className: 'text-xs mb-2', style: { color: 'var(--text-dim)' } }, 'Click an idea to use it as your prompt.'),
                 FIRST_PROMPT_SUGGESTIONS.map((s, i) => h('button', {
                   key: i,
                   type: 'button',
@@ -1391,6 +1397,266 @@ function SuggestionsModal({ isFirst, onSelect, onClose }) {
         ),
         h('div', { className: 'modal-footer' },
           h('button', { type: 'button', onClick: onClose, className: 'btn-ghost px-5 py-2 rounded-xl text-sm' }, 'Close')
+        )
+      )
+    )
+  );
+}
+
+// ====================== SITE ICON (favicon) ======================
+// Turn any picture the browser can show into a square 256px png. A picture that
+// is not square is centred on a transparent background, never cut off.
+const makeSiteIcon = async (file) => {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await loadImageElement(url);
+    const size = 256;
+    const w = img.naturalWidth || size;
+    const ht = img.naturalHeight || size;
+    const scale = size / Math.max(w, ht);
+    const canvas = document.createElement('canvas');
+    canvas.width = size;
+    canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(img, (size - w * scale) / 2, (size - ht * scale) / 2, w * scale, ht * scale);
+    return await canvasToBlob(canvas, 'image/png');
+  } catch (e) {
+    throw new Error('This file could not be read as a picture. Try a PNG or JPG file.');
+  } finally { URL.revokeObjectURL(url); }
+};
+
+function SiteIconModal({ projectId, projectName, iconUrl, isOwn, showToast, onChanged, onClose }) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  const send = async (icon) => {
+    const fd = new FormData();
+    fd.append('project_id', projectId);
+    if (icon) fd.append('files', new File([icon], 'icon.png', { type: 'image/png' }));
+    else fd.append('remove', '1');
+    const data = await api('set_site_icon', 'POST', fd);
+    onChanged(data);
+  };
+  const run = async (work, message) => {
+    setBusy(true);
+    setError('');
+    try { await work(); showToast(message); }
+    catch (err) { setError(err.message); }
+    finally { setBusy(false); }
+  };
+  const pick = (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (file) run(async () => send(await makeSiteIcon(file)), 'Site icon saved');
+  };
+
+  return h('div', { className: 'modal d-block', tabIndex: -1, role: 'dialog', 'aria-modal': true, 'aria-label': 'Site icon', onClick: onClose },
+    h('div', { className: 'modal-dialog' },
+      h('div', { className: 'modal-content', style: { width: '100%', maxWidth: 460 }, onClick: e => e.stopPropagation() },
+        h('div', { className: 'modal-header' },
+          h('h5', { className: 'modal-title' }, 'Site icon'),
+          h('button', { type: 'button', className: 'btn-close', 'aria-label': 'Close', onClick: onClose }, '\u00D7')
+        ),
+        h('div', { style: { padding: 20 } },
+          h('p', { className: 'text-sm', style: { color: 'var(--text-dim)' } }, 'The small picture in the browser tab, also called favicon.'),
+          h('div', { className: 'icon-tab' },
+            iconUrl ? h('img', { src: iconUrl, alt: 'Current site icon' }) : h('span', { className: 'icon-none' }),
+            h('span', { className: 'truncate' }, projectName)
+          ),
+          h('p', { className: 'text-sm', style: { color: 'var(--text-dim)' } },
+            isOwn ? 'This is your own icon. It stays when the site is built again.'
+              : iconUrl ? 'Autonome made this icon from the title and colour of the site. You can replace it with your own, preferably a simple, square picture.'
+              : 'This site has no icon yet. Choose your own, or let Autonome make one.'),
+          error && h('p', { className: 'text-sm mt-2', role: 'alert', style: { color: '#fca5a5' } }, error)
+        ),
+        h('div', { className: 'modal-footer' },
+          (isOwn || !iconUrl) && h('button', { type: 'button', disabled: busy, onClick: () => run(() => send(null), 'Autonome made a site icon'), className: 'btn-ghost px-4 py-2.5 rounded-xl text-sm disabled:opacity-50 mr-auto' }, isOwn ? 'Use the automatic icon' : 'Make one for me'),
+          h('label', { className: 'gradient-btn px-5 py-2.5 text-white rounded-xl text-sm font-semibold cursor-pointer icon-pick' },
+            busy ? 'Saving\u2026' : (isOwn ? 'Choose another icon' : 'Choose my own icon'),
+            h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/gif,image/svg+xml,.ico', disabled: busy, onChange: pick, className: 'sr-only' })
+          )
+        )
+      )
+    )
+  );
+}
+
+// ====================== START SCREEN (empty project) ======================
+const EXAMPLE_PROMPT = "Create a warm, modern website for Bakery Van Damme, a family bakery in Ghent.\nShow our sourdough bread, pastries and birthday cakes.\nOur customers are families from the neighbourhood.\nInclude our opening hours (Tue-Sun, 7 am - 6 pm) and a contact section with phone and address.\nUse soft, natural colours.";
+
+// The questionnaire writes the prompt in the language of the website: the AI
+// writes the site in the language of the request.
+const BRIEF_LANGUAGES = {
+  en: { name: 'English', title: 'Create a website', titleFor: 'Create a website for {x}.', activities: 'What we do', region: 'Region we work in', audience: 'Target group', projects: 'Projects or work to show', likes: 'Websites whose style I like', contact: 'Contact details', phone: 'phone', email: 'e-mail', address: 'address', extra: 'Other wishes', logo: 'Use my uploaded logo in the navigation bar and match the colours of the site to it.', lang: 'Write all texts in English.' },
+  nl: { name: 'Nederlands', title: 'Maak een website', titleFor: 'Maak een website voor {x}.', activities: 'Wat we doen', region: 'Regio waar we werken', audience: 'Doelgroep', projects: 'Projecten of werk om te tonen', likes: 'Websites waarvan ik de stijl mooi vind', contact: 'Contactgegevens', phone: 'telefoon', email: 'e-mail', address: 'adres', extra: 'Andere wensen', logo: 'Gebruik mijn ge\u00FCploade logo in de navigatiebalk en stem de kleuren van de site erop af.', lang: 'Schrijf alle teksten in het Nederlands.' },
+  fr: { name: 'Fran\u00E7ais', title: 'Cr\u00E9e un site web', titleFor: 'Cr\u00E9e un site web pour {x}.', activities: 'Ce que nous faisons', region: 'R\u00E9gion o\u00F9 nous travaillons', audience: 'Public cible', projects: 'Projets ou r\u00E9alisations \u00E0 montrer', likes: 'Sites web dont j\u2019aime le style', contact: 'Coordonn\u00E9es', phone: 't\u00E9l\u00E9phone', email: 'e-mail', address: 'adresse', extra: 'Autres souhaits', logo: 'Utilise mon logo t\u00E9l\u00E9charg\u00E9 dans la barre de navigation et adapte les couleurs du site au logo.', lang: 'R\u00E9dige tous les textes en fran\u00E7ais.' },
+  de: { name: 'Deutsch', title: 'Erstelle eine Website', titleFor: 'Erstelle eine Website f\u00FCr {x}.', activities: 'Was wir machen', region: 'Region, in der wir arbeiten', audience: 'Zielgruppe', projects: 'Projekte oder Arbeiten, die gezeigt werden sollen', likes: 'Websites, deren Stil mir gef\u00E4llt', contact: 'Kontaktdaten', phone: 'Telefon', email: 'E-Mail', address: 'Adresse', extra: 'Weitere W\u00FCnsche', logo: 'Verwende mein hochgeladenes Logo in der Navigationsleiste und stimme die Farben der Website darauf ab.', lang: 'Schreibe alle Texte auf Deutsch.' }
+};
+
+const emptyBrief = () => {
+  const lang = String(navigator.language || 'en').slice(0, 2).toLowerCase();
+  return { company: '', activities: '', region: '', audience: '', phone: '', email: '', address: '', projects: '', likes: '', extra: '', language: BRIEF_LANGUAGES[lang] ? lang : 'en' };
+};
+
+const briefHasAnswers = (brief) => Object.keys(brief).some(k => k !== 'language' && brief[k].trim());
+
+// Turn the answers into a prompt; questions without an answer are left out
+const buildBriefPrompt = (brief, hasLogo) => {
+  const t = BRIEF_LANGUAGES[brief.language] || BRIEF_LANGUAGES.en;
+  const v = (k) => brief[k].trim();
+  const lines = [v('company') ? t.titleFor.replace('{x}', () => v('company')) : t.title + '.'];
+  const add = (label, value) => {
+    if (value) lines.push(label + ':' + (value.indexOf('\n') >= 0 ? '\n' : ' ') + value);
+  };
+  add(t.activities, v('activities'));
+  add(t.region, v('region'));
+  add(t.audience, v('audience'));
+  add(t.projects, v('projects'));
+  add(t.contact, ['phone', 'email', 'address'].filter(k => v(k)).map(k => t[k] + ' ' + v(k).replace(/\s*\n\s*/g, ', ')).join(', '));
+  add(t.likes, v('likes'));
+  add(t.extra, v('extra'));
+  if (hasLogo) lines.push(t.logo);
+  lines.push(t.lang);
+  return lines.join('\n');
+};
+
+const LOGO_TYPES = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', 'image/gif': 'gif' };
+
+// The server recognises an uploaded image called "logo" as the logo, not as a photo
+const isLogoImage = (img) => /^logo\.[a-z]+$/i.test(prettyImageName(img.filename));
+
+function BriefModal({ brief, setBrief, logo, onUploadLogo, onDone, onClose }) {
+  const [logoFile, setLogoFile] = useState(null);
+  const [logoError, setLogoError] = useState('');
+  const [busy, setBusy] = useState(false);
+  const logoPreview = useMemo(() => (logoFile ? URL.createObjectURL(logoFile) : ''), [logoFile]);
+  useEffect(() => () => { if (logoPreview) URL.revokeObjectURL(logoPreview); }, [logoPreview]);
+
+  const set = (key) => (e) => { const value = e.target.value; setBrief(prev => ({ ...prev, [key]: value })); };
+  const field = (key, label, placeholder, opts = {}) => h('div', { className: opts.wide ? 'brief-field brief-wide' : 'brief-field' },
+    h('label', { htmlFor: 'brief-' + key }, label),
+    h(opts.rows ? 'textarea' : 'input', {
+      id: 'brief-' + key,
+      value: brief[key],
+      onChange: set(key),
+      placeholder,
+      ...(opts.rows ? { rows: opts.rows } : { type: opts.type || 'text' })
+    })
+  );
+
+  const pickLogo = (e) => {
+    const file = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!file) return;
+    if (!LOGO_TYPES[file.type]) { setLogoError('Please choose a PNG, JPG, WebP or GIF file.'); return; }
+    setLogoError('');
+    setLogoFile(file);
+  };
+
+  const shownLogo = logoPreview || (logo ? withVersion(logo.url, logo.v) : '');
+  const canFinish = !busy && (briefHasAnswers(brief) || !!shownLogo);
+
+  const finish = async () => {
+    if (!canFinish) return;
+    setBusy(true);
+    try {
+      if (logoFile) await onUploadLogo(new File([logoFile], 'logo.' + LOGO_TYPES[logoFile.type], { type: logoFile.type }));
+      onDone(buildBriefPrompt(brief, !!shownLogo));
+    } catch (err) {
+      setLogoError('The logo could not be uploaded: ' + err.message);
+      setBusy(false);
+    }
+  };
+
+  return h('div', { className: 'modal d-block', tabIndex: -1, role: 'dialog', 'aria-modal': true, 'aria-label': 'Questionnaire' },
+    h('div', { className: 'modal-dialog' },
+      h('div', { className: 'modal-content brief-modal' },
+        h('div', { className: 'modal-header' },
+          h('div', null,
+            h('h5', { className: 'modal-title' }, 'A few questions about your website'),
+            h('p', { className: 'text-xs', style: { color: 'var(--text-dim)' } }, 'Everything is optional. Your answers become a prompt that you can still change.')
+          ),
+          h('button', { type: 'button', className: 'btn-close', 'aria-label': 'Close', onClick: onClose }, '\u00D7')
+        ),
+        h('div', { className: 'modal-body brief-body' },
+          h('div', { className: 'brief-grid' },
+            field('company', 'Company or project name', 'Bakery Van Damme'),
+            h('div', { className: 'brief-field' },
+              h('label', { htmlFor: 'brief-logo' }, 'Logo'),
+              h('div', { className: 'flex items-center gap-3' },
+                shownLogo && h('img', { src: shownLogo, alt: 'Your logo', className: 'brief-logo' }),
+                h('label', { className: 'btn-ghost px-4 py-2.5 rounded-lg text-sm cursor-pointer brief-logo-btn' },
+                  shownLogo ? 'Choose another logo' : 'Choose a file',
+                  h('input', { id: 'brief-logo', type: 'file', accept: Object.keys(LOGO_TYPES).join(','), onChange: pickLogo, className: 'sr-only' })
+                )
+              ),
+              logoError && h('p', { className: 'text-xs mt-1', role: 'alert', style: { color: '#fca5a5' } }, logoError)
+            ),
+            field('activities', 'What do you do?', 'Sourdough bread, pastries, birthday cakes to order', { rows: 3, wide: true }),
+            field('region', 'Region', 'Ghent and surroundings'),
+            field('audience', 'Who is the website for?', 'Families in the neighbourhood, local restaurants'),
+            field('phone', 'Phone', '', { type: 'tel' }),
+            field('email', 'E-mail', '', { type: 'email' }),
+            field('address', 'Address', '', { wide: true }),
+            field('projects', 'Examples of your work', 'Projects, products or references you want to show', { rows: 3, wide: true }),
+            field('likes', 'Websites you like', 'Name them and say what you like about them', { rows: 2, wide: true }),
+            field('extra', 'Anything else?', 'Colours, atmosphere, opening hours\u2026', { rows: 2, wide: true }),
+            h('div', { className: 'brief-field' },
+              h('label', { htmlFor: 'brief-language' }, 'Language of the website'),
+              h('select', { id: 'brief-language', value: brief.language, onChange: set('language') },
+                Object.keys(BRIEF_LANGUAGES).map(k => h('option', { key: k, value: k }, BRIEF_LANGUAGES[k].name)))
+            )
+          )
+        ),
+        h('div', { className: 'modal-footer' },
+          h('button', { type: 'button', onClick: onClose, className: 'btn-ghost px-5 py-2.5 rounded-xl text-sm' }, 'Cancel'),
+          h('button', { type: 'button', onClick: finish, disabled: !canFinish, className: 'gradient-btn px-5 py-2.5 text-white rounded-xl text-sm font-semibold disabled:opacity-40' }, busy ? 'Uploading logo\u2026' : 'Write my prompt')
+        )
+      )
+    )
+  );
+}
+
+// Large, central prompt field for a project that has no website yet
+function StartScreen({ projectName, prompt, setPrompt, promptRef, onKeyDown, onSubmit, onOpenBrief, onOpenSuggestions, notice, uploading, onUpload, imagesStrip, notifyOption }) {
+  return h('div', { className: 'start-screen' },
+    h('div', { className: 'start-inner' },
+      h('h2', { className: 'start-title' }, 'What should ' + projectName + ' look like?'),
+      h('p', { className: 'start-sub' }, 'Describe your website in your own words. A few lines are enough, and you can change everything afterwards.'),
+      notice && h('div', { className: 'start-notice', role: 'alert' }, notice),
+      h('form', { onSubmit, className: 'start-form' },
+        h('textarea', {
+          ref: promptRef,
+          value: prompt,
+          onChange: e => setPrompt(e.target.value),
+          onKeyDown,
+          autoFocus: true,
+          'aria-label': 'Describe your website',
+          placeholder: 'For example:\n\n' + EXAMPLE_PROMPT,
+          className: 'start-input'
+        }),
+        h('div', { className: 'start-actions' },
+          h('label', { className: 'btn-ghost px-4 py-2.5 rounded-xl text-sm cursor-pointer flex items-center gap-2' },
+            uploading && h('div', { className: 'spinner spinner-sm' }),
+            'Add photos',
+            h('input', { type: 'file', accept: 'image/*', onChange: onUpload, className: 'sr-only', multiple: true })
+          ),
+          h('span', { className: 'start-hint' }, 'Enter starts a new line'),
+          h('button', { type: 'submit', disabled: !prompt.trim(), title: 'Build my website (Ctrl+Enter)', className: 'gradient-btn px-6 py-3 text-white rounded-xl font-semibold disabled:opacity-40' }, 'Build my website')
+        )
+      ),
+      imagesStrip,
+      notifyOption,
+      h('div', { className: 'start-help' },
+        h('div', null,
+          h('strong', null, 'Not sure what to write?'),
+          h('p', null, 'Answer a few questions and we write the prompt for you.')
+        ),
+        h('div', { className: 'flex flex-wrap gap-2' },
+          h('button', { type: 'button', onClick: onOpenBrief, className: 'gradient-btn-secondary px-4 py-2.5 text-white rounded-xl text-sm font-semibold' }, 'Answer the questions'),
+          h('button', { type: 'button', disabled: !!prompt.trim() && !isStarterText(prompt), onClick: () => { setPrompt(EXAMPLE_PROMPT); if (promptRef.current) promptRef.current.focus(); }, className: 'btn-ghost px-4 py-2.5 rounded-xl text-sm disabled:opacity-40' }, 'Use the example'),
+          h('button', { type: 'button', onClick: onOpenSuggestions, className: 'btn-ghost px-4 py-2.5 rounded-xl text-sm' }, 'More ideas')
         )
       )
     )
@@ -1603,6 +1869,16 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   const [showMobileMenu, setShowMobileMenu] = useState(false);
   const [showShare, setShowShare] = useState(false);
   const [editingImage, setEditingImage] = useState(null);
+  const [hasSite, setHasSite] = useState(null); // null = not known yet
+  const hasSiteRef = useRef(null);
+  hasSiteRef.current = hasSite;
+  const [jobChecked, setJobChecked] = useState(false);
+  const [startNotice, setStartNotice] = useState('');
+  const [showIcon, setShowIcon] = useState(false);
+  const [showBrief, setShowBrief] = useState(false);
+  const [brief, setBrief] = useState(emptyBrief);
+  const briefPromptRef = useRef(''); // the last prompt written by the questionnaire
+  const lastPromptRef = useRef('');
   const chatEndRef = useRef(null);
   const cancelledRef = useRef(false);
   const promptRef = useRef(null);
@@ -1648,10 +1924,40 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   useEffect(() => { loadProject(); loadImages(); loadBackups(); loadChatHistory(); }, [loadProject, loadImages, loadBackups, loadChatHistory]);
   useEffect(() => { chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, generating]);
 
+  // Is there a website yet? A new or reset project only has the starter page.
+  // A backup is made with every generated site; a duplicated project has a
+  // site without backups, so the page itself is checked as well.
+  useEffect(() => {
+    if (!siteUrl) return;
+    let alive = true;
+    (async () => {
+      let result = true;
+      try {
+        const b = await api(`list_backups&project_id=${projectId}`);
+        if (Object.keys(b || {}).length === 0) {
+          const res = await fetch(siteUrl, { cache: 'no-store' });
+          const html = res.ok ? await res.text() : '';
+          result = !(html.includes('class="starter-bg"') && html.includes('ready for AI generation'));
+        }
+      } catch (e) { /* when in doubt: the normal workspace */ }
+      if (alive) setHasSite(result);
+    })();
+    return () => { alive = false; };
+  }, [siteUrl, projectId, previewKey]);
+
   // NOTE: the keep-session-alive pings live in the App component, so they
   // also work while a long generation is running.
 
+  // The automatic icon changes with the site; refresh it without a loading screen
+  const loadIcon = async () => {
+    try {
+      const mine = Object.values(await api('get_projects')).find(p => String(p.id) === String(projectId));
+      if (mine) setProject(prev => prev ? { ...prev, icon: mine.icon, icon_own: mine.icon_own } : prev);
+    } catch (e) { /* ignore */ }
+  };
+
   const refreshAll = () => {
+    loadIcon();
     loadImages();
     loadBackups();
     setPreviewKey(k => k + 1);
@@ -1679,9 +1985,22 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     return { status: 'timeout' };
   };
 
+  // Nothing was built: on the start screen, say why and give the prompt back
+  const backToStart = (notice) => {
+    setStartNotice(notice);
+    setPrompt(prev => prev.trim() ? prev : lastPromptRef.current);
+  };
+
   const finishJob = (outcome) => {
     setJobId(null);
     setGenerating(false);
+    if (outcome.status === 'done' && outcome.result && outcome.result.message) setHasSite(true);
+    else if (hasSiteRef.current === false) {
+      backToStart(outcome.status === 'cancelled' ? 'Cancelled. Your text is still here.'
+        : outcome.status === 'error' ? 'That did not work: ' + outcome.error
+        : outcome.status === 'timeout' ? 'Building the website took too long. Please try again.'
+        : 'The AI did not return a website. Please try again.');
+    }
     if (outcome.status === 'done') {
       const data = outcome.result || {};
       if (data.message) {
@@ -1722,7 +2041,9 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
         cancelledRef.current = false;
         setJobId(job.job_id);
         setNotifyEmail(job.notify === 1);
+        lastPromptRef.current = job.prompt || '';
         setGenerating(true);
+        setJobChecked(true);
         setMessages(prev => [...prev,
           { role: 'user', content: job.prompt },
           { role: 'assistant', content: '\u23F3 A generation for this project is still running in the background. You cannot submit a new prompt until it finishes (or you cancel it).' }
@@ -1730,6 +2051,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
         const outcome = await pollJob(job.job_id);
         if (alive) finishJob(outcome);
       } catch (e) { /* no active job */ }
+      finally { if (alive) setJobChecked(true); }
     })();
     return () => { alive = false; };
   }, [projectId]); // eslint-disable-line
@@ -1740,6 +2062,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     try {
       const msg = await api('reset_project', 'POST', { project_id: parseInt(projectId) });
       setMessages([]);
+      setStartNotice('');
       setShowHistory(false);
       setPreviewBackup(null);
       showToast(typeof msg === 'string' ? msg : 'Project reset');
@@ -1774,6 +2097,8 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     e?.preventDefault();
     if (!prompt.trim() || generating) return;
     const userMsg = prompt.trim();
+    lastPromptRef.current = userMsg;
+    setStartNotice('');
     setPrompt('');
     cancelledRef.current = false;
     setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
@@ -1796,6 +2121,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
       setJobId(null);
       setGenerating(false);
       setMessages(prev => [...prev, { role: 'assistant', content: '\u274C ' + err.message }]);
+      if (hasSiteRef.current === false) backToStart('That did not work: ' + err.message);
       showToast(err.message, 'error');
     }
   };
@@ -1810,11 +2136,37 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
   };
 
   const handlePromptKeyDown = (e) => {
-    // Enter submits; Shift+Enter inserts a newline
-    if (e.key === 'Enter' && !e.shiftKey) {
+    // Enter is always a new line; only the button or Ctrl+Enter (Cmd+Enter) sends
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
-      handleGenerate();
+      if (!e.repeat) handleGenerate();
     }
+  };
+
+  const handleUploadLogo = async (file) => {
+    await uploadImageRaw([file], parseInt(projectId));
+    // Only one logo: remove the previous one(s)
+    for (const old of images.filter(isLogoImage)) {
+      try { await api('delete_image', 'POST', { project_id: parseInt(projectId), filename: old.filename }); } catch (e) { /* the server uses the newest */ }
+    }
+    await loadImages();
+  };
+
+  // Put the prompt of the questionnaire in the text field. Free text that is
+  // already there stays; an earlier version of the questionnaire is replaced.
+  const handleBriefDone = (text) => {
+    const previous = briefPromptRef.current;
+    briefPromptRef.current = text;
+    setPrompt(prev => {
+      if (previous && prev.includes(previous)) return prev.replace(previous, () => text);
+      return prev.trim() ? text + '\n\n' + prev.trim() : text;
+    });
+    setShowBrief(false);
+    showToast('Your prompt is ready. Check it and click Build my website.');
+    setTimeout(() => {
+      const el = promptRef.current;
+      if (el) { el.focus(); el.setSelectionRange(0, 0); el.scrollTop = 0; }
+    }, 0);
   };
 
   // The AI looks at the photos that were not analysed yet. This happens
@@ -1928,6 +2280,41 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
     );
   }
 
+  // Wait until it is clear which screen is needed, so the wrong one never flashes
+  if (!generating && ((hasSite === null && siteUrl) || !jobChecked)) {
+    return h('div', { className: 'min-h-screen flex items-center justify-center' }, h('div', { className: 'spinner' }));
+  }
+  const showStart = hasSite === false && !generating;
+  const iconUrl = project.icon ? `/sites/${project.folder}/${project.icon}` : '';
+
+  const imagesStrip = images.length > 0 && h('div', { className: showStart ? 'start-images' : 'px-5 pt-3 pb-1' },
+    h('div', { className: 'flex items-center gap-2 mb-2' },
+      h('span', { className: 'section-label' }, 'Images'),
+      h('span', { className: 'text-xs', style: { color: 'var(--text-mute)' } }, images.length),
+      analyzing && h('span', { className: 'text-xs', style: { color: 'var(--accent-2)' } }, '\u{1F441}\uFE0F analysing...')
+    ),
+    h('div', { className: 'flex gap-3 overflow-x-auto pb-2' },
+      images.map(img => h('div', { key: img.filename, className: 'img-thumb', title: (img.alt ? 'alt: ' + img.alt : '') + (img.description ? '\n' + img.description : '') },
+        h('img', { src: withVersion(img.url, img.v), alt: img.alt || prettyImageName(img.filename), title: prettyImageName(img.filename) + ' \u2014 click to rotate or add an effect', onClick: () => setEditingImage(img), className: 'cursor-pointer' }),
+        img.has_original && h('span', { className: 'img-edited', title: 'Edited' }, '\u270E'),
+        img.is_hero && h('span', { className: 'img-hero', title: 'Hero background' }, '\u2605'),
+        h('button', { className: 'img-edit', onClick: () => setEditingImage(img), title: 'Rotate / effect' }, '\u270E'),
+        h('button', { className: 'img-del', onClick: () => handleDeleteImage(img.filename), title: 'Delete' }, '\u00D7')
+      ))
+    )
+  );
+
+  const notifyOption = h('label', { className: 'flex items-center gap-2 mt-2.5 cursor-pointer', style: { userSelect: 'none' } },
+    h('input', {
+      type: 'checkbox',
+      checked: notifyEmail,
+      onChange: e => setNotifyEmail(e.target.checked),
+      disabled: generating,
+      style: { width: 14, height: 14, accentColor: 'var(--accent)' }
+    }),
+    h('span', { className: 'text-xs', style: { color: 'var(--text-dim)' } }, 'Email me when the generation is complete')
+  );
+
   return h('div', { className: 'flex flex-col', style: { height: '100vh' } },
     // Header â€” desktop shows all actions inline, mobile collapses into hamburger
     h('header', { className: 'gradient-header project-header px-5 py-2.5', style: { position: 'relative' } },
@@ -2019,27 +2406,22 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
       showMobileMenu && h('div', { onClick: () => setShowMobileMenu(false), style: { position: 'fixed', inset: 0, zIndex: 45, background: 'transparent' } })
     ),
 
-    // Body
-    h('div', { className: 'flex-1 flex overflow-hidden workspace-body' },
+    // Body: the start screen for an empty project, otherwise preview + chat
+    showStart ? h(StartScreen, {
+      projectName: project.name,
+      prompt, setPrompt, promptRef,
+      onKeyDown: handlePromptKeyDown,
+      onSubmit: handleGenerate,
+      onOpenBrief: () => setShowBrief(true),
+      onOpenSuggestions: () => setShowSuggestions(true),
+      notice: startNotice,
+      uploading, onUpload: handleUpload,
+      imagesStrip, notifyOption
+    }) : h('div', { className: 'flex-1 flex overflow-hidden workspace-body' },
       // Left: preview / code
       h('div', { className: 'flex-1 flex flex-col overflow-hidden', style: { background: 'var(--bg-soft)' } },
         // Images strip
-        images.length > 0 && h('div', { className: 'px-5 pt-3 pb-1' },
-          h('div', { className: 'flex items-center gap-2 mb-2' },
-            h('span', { className: 'section-label' }, 'Images'),
-            h('span', { className: 'text-xs', style: { color: 'var(--text-mute)' } }, images.length),
-            analyzing && h('span', { className: 'text-xs', style: { color: 'var(--accent-2)' } }, '\u{1F441}\uFE0F analysing...')
-          ),
-          h('div', { className: 'flex gap-3 overflow-x-auto pb-2' },
-            images.map(img => h('div', { key: img.filename, className: 'img-thumb', title: (img.alt ? 'alt: ' + img.alt : '') + (img.description ? '\n' + img.description : '') },
-              h('img', { src: withVersion(img.url, img.v), alt: img.alt || prettyImageName(img.filename), title: prettyImageName(img.filename) + ' \u2014 click to rotate or add an effect', onClick: () => setEditingImage(img), className: 'cursor-pointer' }),
-              img.has_original && h('span', { className: 'img-edited', title: 'Edited' }, '\u270E'),
-              img.is_hero && h('span', { className: 'img-hero', title: 'Hero background' }, '\u2605'),
-              h('button', { className: 'img-edit', onClick: () => setEditingImage(img), title: 'Rotate / effect' }, '\u270E'),
-              h('button', { className: 'img-del', onClick: () => handleDeleteImage(img.filename), title: 'Delete' }, '\u00D7')
-            ))
-          )
-        ),
+        imagesStrip,
         // Content: live preview
         h('div', { className: 'flex-1 overflow-hidden px-5 pb-5', style: { paddingTop: 8 } },
           h('div', { className: 'preview-wrap' },
@@ -2047,6 +2429,10 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
               h('span', { className: 'preview-dot', style: { background: '#ef4444' } }),
               h('span', { className: 'preview-dot', style: { background: '#eab308' } }),
               h('span', { className: 'preview-dot', style: { background: '#22c55e' } }),
+              h('button', { onClick: () => setShowIcon(true), className: 'btn-ghost px-2.5 py-1 rounded-lg text-xs flex items-center gap-1.5 flex-shrink-0', title: 'The small picture in the browser tab (favicon)' },
+                iconUrl && h('img', { src: iconUrl, alt: '', style: { width: 16, height: 16 } }),
+                iconUrl ? 'Site icon' : 'Add site icon'
+              ),
               h('span', { className: 'preview-url' }, window.location.origin + siteUrl),
               h('button', { onClick: () => { const url = window.location.origin + siteUrl; copyToClipboard(url, showToast); }, className: 'btn-ghost px-2.5 py-1 rounded-lg text-xs', title: 'Copy URL' }, '\u2398 Copy'),
               h('button', { onClick: () => setPreviewKey(k => k + 1), className: 'btn-ghost px-2.5 py-1 rounded-lg text-xs' }, '\u21BB Refresh')
@@ -2124,7 +2510,7 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
               value: prompt,
               onChange: e => setPrompt(e.target.value),
               onKeyDown: handlePromptKeyDown,
-              placeholder: 'Describe your website\u2026 (Enter = send, Shift+Enter = new line)',
+              placeholder: 'What would you like to change?\n\nSend with the button or Ctrl+Enter.',
               className: 'flex-1 text-sm resize-none prompt-input',
               rows: 4,
               disabled: generating
@@ -2140,19 +2526,11 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
               : h('button', {
                   type: 'submit',
                   disabled: !prompt.trim(),
+                  title: 'Send (Ctrl+Enter)',
                   className: 'gradient-btn px-4 py-2 text-white rounded-xl text-sm font-semibold disabled:opacity-40'
-                }, '\u27A4')
+                }, 'Send')
           ),
-          h('label', { className: 'flex items-center gap-2 mt-2.5 cursor-pointer', style: { userSelect: 'none' } },
-            h('input', {
-              type: 'checkbox',
-              checked: notifyEmail,
-              onChange: e => setNotifyEmail(e.target.checked),
-              disabled: generating,
-              style: { width: 14, height: 14, accentColor: 'var(--accent)' }
-            }),
-            h('span', { className: 'text-xs', style: { color: 'var(--text-dim)' } }, 'Email me when the generation is complete')
-          )
+          notifyOption
         )
       )
     ),
@@ -2166,7 +2544,9 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
       onSaved: () => { setEditingImage(null); loadImages(); },
       onHeroChange: (img, isHero) => {
         loadImages();
-        if (isHero) {
+        if (isHero && !hasSite) {
+          showToast('Hero image set. It will be used when the site is built.');
+        } else if (isHero) {
           // Prefill the prompt so the hero can be applied to the current site right away
           setPrompt(prev => (prev || '').trim() ? prev : 'Use img/' + img.filename + ' as the background image of the hero section.');
           showToast('Hero image set. Send the prompt to apply it to the site.');
@@ -2186,14 +2566,34 @@ function ProjectWorkspace({ user, projectId, showToast, uploadImageRaw }) {
       onRestore: () => handleRestore(previewBackup)
     }),
 
+    showIcon && h(SiteIconModal, {
+      projectId: parseInt(projectId),
+      projectName: project.name,
+      iconUrl,
+      isOwn: !!project.icon_own,
+      showToast,
+      onChanged: (d) => { setProject(prev => ({ ...prev, icon: d.icon, icon_own: d.icon_own })); setPreviewKey(k => k + 1); },
+      onClose: () => setShowIcon(false)
+    }),
+
+    showBrief && h(BriefModal, {
+      brief, setBrief,
+      logo: images.filter(isLogoImage).pop(),
+      onUploadLogo: handleUploadLogo,
+      onDone: handleBriefDone,
+      onClose: () => setShowBrief(false)
+    }),
+
     // Suggestions modal (bootstrap style, small)
     showSuggestions && h(SuggestionsModal, {
-      isFirst: (backups.length === 0 && messages.filter(m => m.role === 'user').length === 0),
+      isFirst: !hasSite,
       onClose: () => setShowSuggestions(false),
       onSelect: (text) => {
         setPrompt(prev => {
           const trimmed = (prev || '').trim();
-          return trimmed ? trimmed + ' ' + text : text;
+          // An example or idea is replaced; text the user wrote is never lost
+          if (!trimmed || (!hasSite && isStarterText(trimmed))) return text;
+          return trimmed + (hasSite ? ' ' : '\n\n') + text;
         });
         setShowSuggestions(false);
         setTimeout(() => { if (promptRef.current) promptRef.current.focus(); }, 0);

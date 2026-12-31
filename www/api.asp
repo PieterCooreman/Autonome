@@ -361,7 +361,7 @@ Function InitSchema(conn)
 
     conn.Execute "CREATE TABLE IF NOT EXISTS password_resets (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL, token TEXT NOT NULL, used INTEGER NOT NULL DEFAULT 0, expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT (datetime('now')))"
 
-    conn.Execute "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT (datetime('now')), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)"
+    conn.Execute "CREATE TABLE IF NOT EXISTS chat_messages (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)"
 
     ' What the AI saw in the uploaded photos (visual analysis + alt text)
     conn.Execute "CREATE TABLE IF NOT EXISTS image_analysis (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, filename TEXT NOT NULL, alt_text TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(project_id, filename))"
@@ -461,6 +461,69 @@ Function HandleSetup()
     End If
 End Function
 
+' Does chat_messages have its created_at column? Asked without causing an error,
+' because a failed query would undo a running transaction. When in doubt: True,
+' so nothing is changed.
+Function ChatMessagesHaveTime(conn)
+    On Error Resume Next
+    Dim rs
+    ChatMessagesHaveTime = True
+    Set rs = conn.Execute("SELECT COUNT(*) AS cnt FROM pragma_table_info('chat_messages') WHERE name='created_at'")
+    If Err.Number = 0 Then
+        If CLng(rs("cnt").Value) = 0 Then ChatMessagesHaveTime = False
+        rs.Close
+    End If
+    Err.Clear
+    On Error Goto 0
+End Function
+
+' Databases made by an older version miss created_at in chat_messages, and stored
+' the time of a message in duration_seconds. SQLite cannot add this column with
+' its default, so the table is rebuilt once, with all messages kept. Everything is
+' one transaction: when a step fails, the old table stays as it was.
+Sub RepairChatMessages(conn)
+    On Error Resume Next
+    Dim t, ok
+    If ChatMessagesHaveTime(conn) Then Exit Sub
+    Err.Clear
+
+    conn.BeginTrans
+    conn.Execute "CREATE TABLE chat_messages_new (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, reasoning TEXT NOT NULL DEFAULT '', tokens_in INTEGER NOT NULL DEFAULT 0, tokens_out INTEGER NOT NULL DEFAULT 0, duration_seconds INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE)"
+    ok = (Err.Number = 0)
+    Err.Clear
+    If ok Then
+        ' Another request may have repaired the table while this one was waiting
+        If ChatMessagesHaveTime(conn) Then ok = False
+    End If
+    If ok Then
+        ' Time of a message: its own, or that of the message before it plus the
+        ' duration of the generation
+        t = "COALESCE(CASE WHEN typeof(m.duration_seconds)='text' THEN m.duration_seconds END, " & _
+            "(SELECT datetime(q.duration_seconds, '+' || CAST(m.duration_seconds AS INTEGER) || ' seconds') FROM chat_messages q WHERE q.project_id=m.project_id AND q.id<m.id AND typeof(q.duration_seconds)='text' ORDER BY q.id DESC LIMIT 1), datetime('now'))"
+        conn.Execute "INSERT INTO chat_messages_new (id, project_id, role, content, reasoning, tokens_in, tokens_out, duration_seconds, created_at) " & _
+            "SELECT m.id, m.project_id, m.role, m.content, m.reasoning, m.tokens_in, m.tokens_out, CASE WHEN typeof(m.duration_seconds)='text' THEN 0 ELSE m.duration_seconds END, " & t & " FROM chat_messages m"
+        ok = (Err.Number = 0)
+        Err.Clear
+    End If
+    If ok Then
+        conn.Execute "DROP TABLE chat_messages"
+        ok = (Err.Number = 0)
+        Err.Clear
+    End If
+    If ok Then
+        conn.Execute "ALTER TABLE chat_messages_new RENAME TO chat_messages"
+        ok = (Err.Number = 0)
+        Err.Clear
+    End If
+    If ok Then
+        conn.CommitTrans
+    Else
+        conn.RollbackTrans
+    End If
+    Err.Clear
+    On Error Goto 0
+End Sub
+
 ' Run lightweight migrations on every request so existing databases get new columns/tables
 ' without needing a full InitSchema (which only runs on fresh install).
 Sub EnsureMigrations(conn)
@@ -479,6 +542,8 @@ Sub EnsureMigrations(conn)
     conn.Execute "ALTER TABLE chat_messages ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0"
     Err.Clear
     conn.Execute "ALTER TABLE chat_messages ADD COLUMN duration_seconds INTEGER NOT NULL DEFAULT 0"
+    Err.Clear
+    RepairChatMessages conn
     Err.Clear
     conn.Execute "CREATE TABLE IF NOT EXISTS image_analysis (id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL, filename TEXT NOT NULL, alt_text TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(project_id, filename))"
     Err.Clear
@@ -1062,6 +1127,8 @@ Function HandleGetProjects()
     End If
     On Error Goto 0
 
+    Dim fsoIcon
+    Set fsoIcon = Server.CreateObject("Scripting.FileSystemObject")
     Set projects = Server.CreateObject("Scripting.Dictionary")
     idx = 0
     Do While Not rs.EOF
@@ -1083,6 +1150,8 @@ Function HandleGetProjects()
         On Error Goto 0
         p.Add "created_at", rs("created_at").Value
         p.Add "updated_at", rs("updated_at").Value
+        p.Add "icon", SiteIconHref(fsoIcon, GetProjectDir(p("folder")))
+        p.Add "icon_own", fsoIcon.FileExists(GetProjectDir(p("folder")) & "site-icon.png")
 
         projects.Add idx, p
         idx = idx + 1
@@ -1141,6 +1210,7 @@ Function HandleCreateProject()
             EnsureDir projectDir & "img"
             EnsureDir projectDir & "backups"
             WriteStarterFiles projectDir, projectName
+            ApplySiteIcon fso, projectDir
         End If
 
         Dim pData
@@ -1664,6 +1734,7 @@ Function HandleResetProject()
 
     ' Lay down the fresh onboarding files
     WriteStarterFiles projectDir, projectName
+    ApplySiteIcon fso, projectDir ' an uploaded icon is kept, like the photos
 
     Response.Write JsonOk("Project reset - your photos were kept")
 End Function
@@ -2366,6 +2437,11 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
     imgDir = projectDir & "img\"
     imgUrls = GetImageUrls(imgDir)
 
+    ' The logo (an upload named "logo") is not a photo: take it out of the photo
+    ' list, so a project with only a logo still gets photos for its content.
+    Dim logoUrl
+    logoUrl = TakeLogoUrl(imgUrls)
+
     ' What did the AI see in the uploaded photos? (visual analysis + alt text)
     Dim imgAnalysis, imgNotes
     Set imgAnalysis = LoadImageAnalysis(projectId)
@@ -2399,6 +2475,13 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
     Next
 
     fullPrompt = buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, existingCss, existingJs, imgUrls, wikienabled, promptHistory, sectionsEnabled, imgNotes, heroImg, photoSearchOn)
+    If Len(logoUrl) > 0 Then
+        fullPrompt = "LOGO (uploaded by the user):" & vbCrLf & _
+            "- " & logoUrl & " is the logo. Show it in the navbar with <img src=""" & logoUrl & """>, exactly this relative path, with the company name as alt text and a height of 40 to 56px (width auto)." & vbCrLf & _
+            "- Do not draw another logo. The logo is not a photo: never use it as a hero, gallery or content image, and the photo rules below do not apply to it." & vbCrLf & _
+            "- Match the accent color of the site to the colors of the logo when they are described here." & vbCrLf & _
+            BuildImageAnalysisNotes(logoUrl, imgAnalysis) & vbCrLf & vbCrLf & fullPrompt
+    End If
 
     ' LLM call with up to 2 retries (3 attempts total). Accepts a complete
     ' document first (even when it echoes old ID markers), otherwise merges
@@ -2649,6 +2732,14 @@ Function RunGeneration(username, projectId, projectName, folderName, userPrompt,
             If guardedHtml <> finalHtml Then
                 WriteFileUtf8 projectDir & "index.html", guardedHtml
                 finalHtml = guardedHtml
+            End If
+            ' Site icon: uploaded by the user, or drawn for this version of the site
+            Dim iconHtml
+            MakeSiteIcon finalHtml, fso, projectDir
+            iconHtml = EnsureSiteIcon(finalHtml, fso, projectDir)
+            If iconHtml <> finalHtml Then
+                WriteFileUtf8 projectDir & "index.html", iconHtml
+                finalHtml = iconHtml
             End If
             ' Every uploaded photo gets a short alt attribute (AI alt text when
             ' the photo was analyzed, a readable fallback otherwise)
@@ -3082,6 +3173,27 @@ Function HandleActiveJob()
     Response.Write JsonOk(job)
 End Function
 
+' Remove the logo (img/<timestamp>_logo.<ext>) from the list of image paths and
+' return its path, or "" when there is none. With several logos the newest wins.
+Function TakeLogoUrl(ByRef imgUrls)
+    Dim ln, rest, base, found
+    found = ""
+    TakeLogoUrl = ""
+    If Len(imgUrls) = 0 Then Exit Function
+    rest = ""
+    For Each ln In Split(imgUrls, vbCrLf)
+        base = LCase(FileBaseName(ln))
+        If Len(base) = 24 And Right(base, 5) = "_logo" Then
+            If ln > found Then found = ln
+        Else
+            If Len(rest) > 0 Then rest = rest & vbCrLf
+            rest = rest & ln
+        End If
+    Next
+    imgUrls = rest
+    TakeLogoUrl = found
+End Function
+
 Function GetImageUrls(imgDir)
     On Error Resume Next
     Dim fso, folder, file, urls, ext, prefix
@@ -3210,6 +3322,7 @@ Function buildAiPrompt(userPrompt, systemPrompt, projectName, existingIndex, exi
     sb = sb & "SEO & ACCESSIBILITY (mandatory):" & vbCrLf
     sb = sb & "- Every <img> must have a meaningful alt attribute (never omit it, never leave it empty). For uploaded photos use the suggested alt text from the PHOTO ANALYSIS block." & vbCrLf
     sb = sb & "- Include a descriptive <title> and <meta name=""description""> in <head>" & vbCrLf
+    sb = sb & "- Do not add favicon or apple-touch-icon links: the system adds the site icon. Only if the user asks for a specific favicon: one <link rel=""icon""> with an inline SVG data URI." & vbCrLf
     sb = sb & "- Exactly ONE <h1> per page; headings in logical order (h1 then h2 then h3)" & vbCrLf
     sb = sb & "- Ensure sufficient color contrast between text and background" & vbCrLf
     sb = sb & "- Use aria-label on icon-only buttons and nav toggles" & vbCrLf
@@ -5444,6 +5557,414 @@ Function InjectOpenGraphTags(html, projectName, publicUrl, siteUrl, imgRel)
     End If
 
     InjectOpenGraphTags = s
+End Function
+
+' =================== SITE ICON (favicon) ===================
+' site-icon.png       the icon the user uploaded; always goes first
+' site-icon-auto.png  the icon Autonome draws itself: the first letter of the
+'                     site title in the accent color of the site
+' Both are in the project root (not in img\, so they are never treated as a
+' photo). favicon.ico is the same icon, for hosting elsewhere.
+
+' Relative url of the icon in use, with a version (img?v=...), or ""
+Function SiteIconHref(fso, projectDir)
+    Dim d, iconFile
+    SiteIconHref = ""
+    iconFile = "site-icon.png"
+    If Not fso.FileExists(projectDir & iconFile) Then iconFile = "site-icon-auto.png"
+    If Not fso.FileExists(projectDir & iconFile) Then Exit Function
+    d = fso.GetFile(projectDir & iconFile).DateLastModified
+    SiteIconHref = iconFile & "?v=" & Year(d) & Right("0" & Month(d), 2) & Right("0" & Day(d), 2) & Right("0" & Hour(d), 2) & Right("0" & Minute(d), 2) & Right("0" & Second(d), 2)
+End Function
+
+' Strokes of a letter or digit on a grid of about 4 x 6 (y goes down):
+' "L x y x y ..." is a line, "A cx cy rx ry from to" an arc in degrees.
+' Drawn as shapes, so no font has to be installed on the server.
+Function IconGlyph(ch)
+    Select Case ch
+        Case "A": IconGlyph = "L 0 6 2.2 0 4.4 6|L 0.9 4 3.5 4"
+        Case "B": IconGlyph = "L 2.2 2.8 0 2.8 0 0 2.2 0|A 2.2 1.4 1.4 1.4 -90 90|L 0 2.8 0 6 2.3 6|A 2.3 4.4 1.6 1.6 -90 90"
+        Case "C": IconGlyph = "A 2.3 3 2.3 3 45 315"
+        Case "D": IconGlyph = "L 1.3 0 0 0 0 6 1.3 6|A 1.3 3 2.8 3 -90 90"
+        Case "E": IconGlyph = "L 3.6 0 0 0 0 6 3.6 6|L 0 3 3.1 3"
+        Case "F": IconGlyph = "L 3.6 0 0 0 0 6|L 0 3 3.1 3"
+        Case "G": IconGlyph = "A 2.3 3 2.3 3 0 312|L 2.6 3 4.6 3"
+        Case "H": IconGlyph = "L 0 0 0 6|L 4 0 4 6|L 0 3 4 3"
+        Case "I": IconGlyph = "L 0 0 0 6"
+        Case "J": IconGlyph = "L 3.2 0 3.2 4.3|A 1.6 4.3 1.6 1.7 0 165"
+        Case "K": IconGlyph = "L 0 0 0 6|L 3.8 0 0 3.6|L 1.4 2.3 4 6"
+        Case "L": IconGlyph = "L 0 0 0 6 3.5 6"
+        Case "M": IconGlyph = "L 0 6 0 0 2.5 3.6 5 0 5 6"
+        Case "N": IconGlyph = "L 0 6 0 0 4 6 4 0"
+        Case "O", "0": IconGlyph = "A 2.5 3 2.5 3 0 360"
+        Case "P": IconGlyph = "L 0 6 0 0 2.2 0|A 2.2 1.75 1.75 1.75 -90 90|L 2.2 3.5 0 3.5"
+        Case "Q": IconGlyph = "A 2.5 3 2.5 3 0 360|L 3.1 4.2 4.8 6.2"
+        Case "R": IconGlyph = "L 0 6 0 0 2.2 0|A 2.2 1.7 1.7 1.7 -90 90|L 2.2 3.4 0 3.4|L 2.1 3.4 4 6"
+        Case "S": IconGlyph = "A 2 1.5 1.75 1.5 -35 -270|A 2 4.5 1.95 1.5 -90 145"
+        Case "T": IconGlyph = "L 0 0 4.2 0|L 2.1 0 2.1 6"
+        Case "U": IconGlyph = "L 0 0 0 4|A 2 4 2 2 180 0|L 4 4 4 0"
+        Case "V": IconGlyph = "L 0 0 2.2 6 4.4 0"
+        Case "W": IconGlyph = "L 0 0 1.4 6 2.9 1.4 4.4 6 5.8 0"
+        Case "X": IconGlyph = "L 0 0 4 6|L 4 0 0 6"
+        Case "Y": IconGlyph = "L 0 0 2.1 3 4.2 0|L 2.1 3 2.1 6"
+        Case "Z": IconGlyph = "L 0 0 4 0 0 6 4 6"
+        Case "1": IconGlyph = "L 0 1.3 1.6 0 1.6 6"
+        Case "2": IconGlyph = "A 2 1.8 1.9 1.8 -170 40|L 3.455 2.957 0.1 6 4 6"
+        Case "3": IconGlyph = "A 2 1.5 1.7 1.5 -150 90|A 2 4.5 1.9 1.5 -90 150"
+        Case "4": IconGlyph = "L 3 6 3 0 0 4.2 4.2 4.2"
+        Case "5": IconGlyph = "L 3.6 0 0.7 0 0.445 2.88|A 1.9 4.1 1.9 1.9 -140 150"
+        Case "6": IconGlyph = "A 2 4.1 1.9 1.9 0 360|A 3.4 4.1 3.3 4.1 180 265"
+        Case "7": IconGlyph = "L 0 0 4 0 1.4 6"
+        Case "8": IconGlyph = "A 2 1.45 1.6 1.45 0 360|A 2 4.45 1.9 1.55 0 360"
+        Case "9": IconGlyph = "A 2 1.9 1.9 1.9 0 360|A 0.6 1.9 3.3 4.1 0 85"
+        Case Else: IconGlyph = ""
+    End Select
+End Function
+
+' First letter or digit of a title, without an accent, e.g. "Epicerie" -> "E".
+' "" when the title has none that can be drawn (e.g. Chinese).
+Function IconLetter(title)
+    Dim i, ch, t, w
+    IconLetter = ""
+    t = Trim(title)
+    ' Skip openings that say nothing about the site
+    For Each w In Array("home - ", "home | ", "welcome to ", "welkom bij ", "bienvenue chez ", "willkommen bei ")
+        If LCase(Left(t, Len(w))) = w Then t = Trim(Mid(t, Len(w) + 1))
+    Next
+    For i = 1 To Len(t)
+        ch = UCase(Mid(t, i, 1))
+        Select Case AscW(ch)
+            Case 192, 193, 194, 195, 196, 197, 198: ch = "A"
+            Case 199: ch = "C"
+            Case 200, 201, 202, 203: ch = "E"
+            Case 204, 205, 206, 207: ch = "I"
+            Case 209: ch = "N"
+            Case 210, 211, 212, 213, 214, 216, 338: ch = "O"
+            Case 217, 218, 219, 220: ch = "U"
+            Case 221, 376: ch = "Y"
+        End Select
+        If Len(IconGlyph(ch)) > 0 Then
+            IconLetter = ch
+            Exit Function
+        End If
+    Next
+End Function
+
+' The accent color of a page as "rrggbb": the lively color that is used most in
+' the <head>, where css variables called accent/primary/brand count much more.
+' "" when the page only has greys.
+Function SiteAccentColor(html)
+    Dim css, p, i, hexv, ch, r, g, b, hi, lo, scores, points, before, best, k, headEnd
+    SiteAccentColor = ""
+    headEnd = InStr(1, html, "</head>", 1)
+    If headEnd = 0 Then Exit Function
+    css = LCase(Left(html, headEnd))
+    Set scores = Server.CreateObject("Scripting.Dictionary")
+    p = InStr(1, css, "#")
+    Do While p > 0
+        hexv = ""
+        For i = p + 1 To p + 8
+            ch = Mid(css, i, 1)
+            If Len(ch) = 0 Then Exit For
+            If InStr("0123456789abcdef", ch) = 0 Then Exit For
+            hexv = hexv & ch
+        Next
+        If Len(hexv) = 3 Then hexv = Mid(hexv, 1, 1) & Mid(hexv, 1, 1) & Mid(hexv, 2, 1) & Mid(hexv, 2, 1) & Mid(hexv, 3, 1) & Mid(hexv, 3, 1)
+        If Len(hexv) = 6 Then
+            r = CLng("&H" & Mid(hexv, 1, 2))
+            g = CLng("&H" & Mid(hexv, 3, 2))
+            b = CLng("&H" & Mid(hexv, 5, 2))
+            hi = r: If g > hi Then hi = g
+            If b > hi Then hi = b
+            lo = r: If g < lo Then lo = g
+            If b < lo Then lo = b
+            If hi - lo >= 60 Then
+                points = 1
+                before = ""
+                If p > 30 Then
+                    before = Mid(css, p - 30, 30)
+                Else
+                    before = Left(css, p - 1)
+                End If
+                ' Only the declaration this color belongs to
+                For Each ch In Array(";", "{", "}")
+                    If InStrRev(before, ch) > 0 Then before = Mid(before, InStrRev(before, ch) + 1)
+                Next
+                If InStr(before, "--") > 0 Then
+                    If InStr(before, "accent") > 0 Or InStr(before, "primary") > 0 Or InStr(before, "brand") > 0 Then points = 20
+                End If
+                If scores.Exists(hexv) Then points = points + scores(hexv)
+                scores(hexv) = points
+            End If
+        End If
+        p = InStr(p + 1, css, "#")
+    Loop
+    best = 0
+    For Each k In scores.Keys
+        If scores(k) > best Then
+            best = scores(k)
+            SiteAccentColor = k
+        End If
+    Next
+End Function
+
+' Draw the automatic icon with ASPPY.Image. It is drawn large and then made
+' smaller, which gives smooth edges.
+Sub DrawSiteIcon(letter, hexv, savePath)
+    Dim img, d, ink, r, g, b, lum, glyph, stroke, part, i, n, pts, xs, ys, a, rad
+    Dim minX, maxX, minY, maxY, scale, offX, offY, w, x1, y1, x2, y2, strokes, k
+    r = CLng("&H" & Mid(hexv, 1, 2))
+    g = CLng("&H" & Mid(hexv, 3, 2))
+    b = CLng("&H" & Mid(hexv, 5, 2))
+    ink = "#ffffff"
+    lum = 0.299 * r + 0.587 * g + 0.114 * b
+    If lum > 165 Then ink = "#1b1b1f"
+
+    ' Rounded square
+    Set img = ASPPY.Image.Image.New("RGBA", Array(1024, 1024), Array(0, 0, 0, 0))
+    Set d = ASPPY.Image.ImageDraw.Draw(img)
+    d.Rectangle Array(220, 0, 803, 1023), Null, "#" & hexv
+    d.Rectangle Array(0, 220, 1023, 803), Null, "#" & hexv
+    d.Ellipse Array(0, 0, 440, 440), Null, "#" & hexv
+    d.Ellipse Array(583, 0, 1023, 440), Null, "#" & hexv
+    d.Ellipse Array(0, 583, 440, 1023), Null, "#" & hexv
+    d.Ellipse Array(583, 583, 1023, 1023), Null, "#" & hexv
+
+    glyph = IconGlyph(letter)
+    If Len(glyph) = 0 Then
+        ' No letter to draw: a simple ring
+        glyph = IconGlyph("O")
+    End If
+
+    ' All strokes as lists of points, and the size of the letter
+    Set strokes = Server.CreateObject("Scripting.Dictionary")
+    minX = 99: maxX = -99: minY = 99: maxY = -99
+    For Each stroke In Split(glyph, "|")
+        part = Split(stroke, " ")
+        pts = ""
+        If part(0) = "L" Then
+            For i = 1 To UBound(part) Step 2
+                pts = pts & " " & CLng(IconNum(part(i)) * 1000) & " " & CLng(IconNum(part(i + 1)) * 1000)
+            Next
+        Else
+            For i = 0 To 48
+                a = IconNum(part(5)) + (IconNum(part(6)) - IconNum(part(5))) * i / 48
+                rad = a * 3.14159265358979 / 180
+                pts = pts & " " & CLng((IconNum(part(1)) + IconNum(part(3)) * Cos(rad)) * 1000) & " " & CLng((IconNum(part(2)) + IconNum(part(4)) * Sin(rad)) * 1000)
+            Next
+        End If
+        part = Split(Trim(pts), " ")
+        For i = 0 To UBound(part) Step 2
+            If CLng(part(i)) / 1000 < minX Then minX = CLng(part(i)) / 1000
+            If CLng(part(i)) / 1000 > maxX Then maxX = CLng(part(i)) / 1000
+            If CLng(part(i + 1)) / 1000 < minY Then minY = CLng(part(i + 1)) / 1000
+            If CLng(part(i + 1)) / 1000 > maxY Then maxY = CLng(part(i + 1)) / 1000
+        Next
+        strokes.Add strokes.Count, part
+    Next
+
+    ' Centre the letter, with a thick line and round ends
+    w = 124
+    scale = 480 / (maxY - minY)
+    offX = 512 - (minX + maxX) / 2 * scale
+    offY = 512 - (minY + maxY) / 2 * scale
+    For k = 0 To strokes.Count - 1
+        part = strokes(k)
+        n = (UBound(part) + 1) / 2
+        For i = 0 To n - 1
+            x2 = CLng(offX + CLng(part(i * 2)) / 1000 * scale)
+            y2 = CLng(offY + CLng(part(i * 2 + 1)) / 1000 * scale)
+            d.Ellipse Array(x2 - w / 2, y2 - w / 2, x2 + w / 2, y2 + w / 2), Null, ink
+            If i > 0 Then d.Line Array(x1, y1, x2, y2), ink, w
+            x1 = x2
+            y1 = y2
+        Next
+    Next
+
+    img.Resize(Array(256, 256)).Save savePath
+End Sub
+
+' "-0.5" -> -0.5, whatever decimal separator the server uses
+Function IconNum(v)
+    Dim s, neg, q, frac
+    s = v
+    neg = (Left(s, 1) = "-")
+    If neg Then s = Mid(s, 2)
+    q = InStr(s, ".")
+    If q = 0 Then
+        IconNum = CLng(s)
+    Else
+        frac = Mid(s, q + 1)
+        IconNum = CLng(Left(s, q - 1)) + CLng(frac) / (10 ^ Len(frac))
+    End If
+    If neg Then IconNum = -IconNum
+End Function
+
+' Draw the automatic icon for this page and put the icon in use in favicon.ico.
+' Never stops a generation: without an icon the site works just as well.
+Sub MakeSiteIcon(html, fso, projectDir)
+    On Error Resume Next
+    Dim title, a, b, c, color, palette, i, total, src, icoImg
+    title = ""
+    a = InStr(1, html, "<title", 1)
+    If a > 0 Then
+        b = InStr(a, html, ">")
+        c = InStr(a, html, "</title>", 1)
+        If b > 0 And c > b Then title = Trim(Mid(html, b + 1, c - b - 1))
+    End If
+    color = SiteAccentColor(html)
+    If Len(color) = 0 Then
+        ' A page without color: always the same color for the same title
+        palette = Array("2563eb", "0f766e", "b45309", "be123c", "6d28d9", "15803d", "c2410c", "0369a1")
+        total = 0
+        For i = 1 To Len(title)
+            total = (total * 7 + Abs(AscW(Mid(title, i, 1)))) Mod 9973
+        Next
+        color = palette(total Mod 8)
+    End If
+    DrawSiteIcon IconLetter(title), color, projectDir & "site-icon-auto.png"
+    Err.Clear
+
+    src = projectDir & "site-icon.png"
+    If Not fso.FileExists(src) Then src = projectDir & "site-icon-auto.png"
+    If fso.FileExists(src) Then
+        Set icoImg = ASPPY.Image.Image.Open(src)
+        icoImg.Save projectDir & "favicon.ico"
+        Set icoImg = Nothing
+    End If
+    Err.Clear
+    On Error Goto 0
+End Sub
+
+' Make the icon links in <head> match the icon in use. An uploaded icon replaces
+' every other icon link. The automatic icon gives way to an icon that the AI made
+' on request (an inline image or an uploaded photo).
+' Runs after every generation, restore and reset, so the icon never gets lost.
+Function EnsureSiteIcon(html, fso, projectDir)
+    Dim s, iconHref, p, tagEnd, tagStr, rel, isIcon, headClose, lineStart, ownIcon, linkHref, keepsOther
+    EnsureSiteIcon = html
+    s = html
+    If InStr(1, s, "</head>", 1) = 0 Then Exit Function
+    iconHref = SiteIconHref(fso, projectDir)
+    If Len(iconHref) = 0 Then Exit Function
+    ownIcon = fso.FileExists(projectDir & "site-icon.png")
+    keepsOther = False
+
+    p = InStr(1, s, "<link", 1)
+    Do While p > 0
+        If p > InStr(1, s, "</head>", 1) Then Exit Do
+        tagEnd = InStr(p, s, ">", 0)
+        If tagEnd = 0 Then Exit Do
+        tagStr = Mid(s, p, tagEnd - p + 1)
+        rel = " " & LCase(ExtractTagAttr(tagStr, "rel")) & " "
+        isIcon = (InStr(rel, " icon ") > 0 Or InStr(rel, " apple-touch-icon") > 0 Or InStr(rel, " mask-icon ") > 0)
+        If isIcon And Not ownIcon Then
+            linkHref = LCase(ExtractTagAttr(tagStr, "href"))
+            If Left(linkHref, 10) = "data:image" Or Left(linkHref, 4) = "img/" Then
+                isIcon = False
+                keepsOther = True
+            End If
+        End If
+        If isIcon Then
+            ' Also remove the indentation and line break in front of the tag
+            lineStart = p
+            Do While lineStart > 1
+                If InStr(" " & vbTab & vbCr & vbLf, Mid(s, lineStart - 1, 1)) = 0 Then Exit Do
+                lineStart = lineStart - 1
+            Loop
+            s = Left(s, lineStart - 1) & Mid(s, tagEnd + 1)
+            p = InStr(lineStart, s, "<link", 1)
+        Else
+            p = InStr(tagEnd, s, "<link", 1)
+        End If
+    Loop
+
+    If Not keepsOther Then
+        headClose = InStr(1, s, "</head>", 1)
+        lineStart = headClose
+        Do While lineStart > 1
+            If InStr(" " & vbTab & vbCr & vbLf, Mid(s, lineStart - 1, 1)) = 0 Then Exit Do
+            lineStart = lineStart - 1
+        Loop
+        s = Left(s, lineStart - 1) & vbCrLf & _
+            "    <link rel=""icon"" type=""image/png"" href=""" & iconHref & """>" & vbCrLf & _
+            "    <link rel=""apple-touch-icon"" href=""" & iconHref & """>" & vbCrLf & Mid(s, headClose)
+    End If
+    EnsureSiteIcon = s
+End Function
+
+' Draw the automatic icon and apply the icon in use to the index.html on disk
+Sub ApplySiteIcon(fso, projectDir)
+    Dim html, newHtml
+    If Not fso.FileExists(projectDir & "index.html") Then Exit Sub
+    html = ReadFileContent(fso, projectDir & "index.html")
+    If IsNull(html) Then Exit Sub
+    If Len(html) = 0 Then Exit Sub
+    MakeSiteIcon html, fso, projectDir
+    newHtml = EnsureSiteIcon(html, fso, projectDir)
+    If newHtml <> html Then WriteFileUtf8 projectDir & "index.html", newHtml
+End Sub
+
+' Upload the site icon (form: project_id + a square png, made by the browser from
+' the chosen file) or go back to the automatic icon (form: project_id, remove=1).
+Function HandleSetSiteIcon()
+    RequireAuth()
+
+    Dim projectId, folderName, projectDir, fso, result, f, upFile, tmpPath, img, okImg
+    projectId = Request.Form("project_id")
+    If Len(projectId) = 0 Or Not IsNumeric(projectId) Then
+        Response.Write JsonError("project_id required", 400)
+        Exit Function
+    End If
+    folderName = GetOwnedProjectFolder(projectId)
+    If IsNull(folderName) Then
+        Response.Write JsonError("Project not found", 404)
+        Exit Function
+    End If
+    projectDir = GetProjectDir(folderName)
+    Set fso = Server.CreateObject("Scripting.FileSystemObject")
+
+    If Request.Form("remove") = "1" Then
+        If fso.FileExists(projectDir & "site-icon.png") Then fso.DeleteFile projectDir & "site-icon.png", True
+    Else
+        If Request.Files.Count = 0 Then
+            Response.Write JsonError("No file uploaded", 400)
+            Exit Function
+        End If
+        For Each f In Request.Files
+            Set upFile = f
+            Exit For
+        Next
+        tmpPath = projectDir & "_siteicon_tmp.png"
+        upFile.SaveAs tmpPath
+
+        ' Only a real, small, square png is accepted; it is written again by the server
+        okImg = False
+        On Error Resume Next
+        Set img = ASPPY.Image.Image.Open(tmpPath)
+        If Err.Number = 0 Then
+            If img.Format = "PNG" And img.Width = img.Height And img.Width >= 16 And img.Width <= 512 Then
+                img.Save projectDir & "site-icon.png"
+                If Err.Number = 0 Then okImg = True
+            End If
+        End If
+        Err.Clear
+        Set img = Nothing
+        fso.DeleteFile tmpPath, True
+        Err.Clear
+        On Error Goto 0
+        If Not okImg Then
+            Response.Write JsonError("The icon could not be read. Try a PNG or JPG file.", 400)
+            Exit Function
+        End If
+    End If
+
+    ApplySiteIcon fso, projectDir
+
+    Set result = Server.CreateObject("Scripting.Dictionary")
+    result.Add "icon", SiteIconHref(fso, projectDir)
+    result.Add "icon_own", fso.FileExists(projectDir & "site-icon.png")
+    Response.Write JsonOk(result)
 End Function
 
 ' Responsive safety net: viewport meta + overflow guards against mobile
@@ -7912,6 +8433,7 @@ Function HandleRestoreBackup()
             restored = restored + 1
         End If
     Next
+    ApplySiteIcon fso, projectDir ' the version may be older than the site icon
 
     ' Update project timestamp
     Dim conn2
@@ -7957,7 +8479,7 @@ Function HandleDownloadProject()
     EnsureDir stageDir
 
     Dim names, i
-    names = Array("index.html", "style.css", "script.js", "favicon.ico")
+    names = Array("index.html", "style.css", "script.js", "favicon.ico", "site-icon.png", "site-icon-auto.png")
     For i = 0 To UBound(names)
         If fso.FileExists(projectDir & names(i)) Then
             fso.CopyFile projectDir & names(i), stageDir & names(i), True
@@ -8236,6 +8758,8 @@ ElseIf action = "list_images" Then
     HandleListImages
 ElseIf action = "edit_image" Then
     HandleEditImage
+ElseIf action = "set_site_icon" Then
+    HandleSetSiteIcon
 ElseIf action = "delete_image" Then
     HandleDeleteImage
 ElseIf action = "set_hero_image" Then
